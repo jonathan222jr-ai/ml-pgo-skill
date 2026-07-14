@@ -1,5 +1,0 @@
-*.fatbin
-*.cubin
-gvprof/*
-
-.vscode/
