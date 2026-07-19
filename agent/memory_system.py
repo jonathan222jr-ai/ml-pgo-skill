@@ -17,6 +17,8 @@ from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 import logging
+import tempfile
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -134,9 +136,13 @@ class BottleneckClassifier:
 class MemorySystem:
     """Main knowledge base system."""
     
-    def __init__(self, storage_path: str = "/tmp/ml_pgo_memory"):
+    def __init__(self, storage_path: str = None):
+        # Use cross-platform temp directory if not specified
+        if storage_path is None:
+            storage_path = os.path.join(tempfile.gettempdir(), "ml_pgo_memory")
+        
         self.storage_path = Path(storage_path)
-        self.storage_path.mkdir(exist_ok=True)
+        self.storage_path.mkdir(parents=True, exist_ok=True)
         
         # In-memory indexes (loaded from disk on init)
         self.signatures: Dict = self._load_or_create("signatures.json", {})

@@ -16,6 +16,7 @@ Architecture:
 
 import json
 import os
+import tempfile
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from dataclasses import asdict
@@ -45,10 +46,16 @@ class EnhancedMLPGOAgent:
     """
     
     def __init__(self, api_key: Optional[str] = None, 
-                 memory_path: str = "/tmp/ml_pgo_memory",
-                 token_path: str = "/tmp/ml_pgo_tokens",
+                 memory_path: str = None,
+                 token_path: str = None,
                  model: str = "claude-sonnet-4-6"):
         """Initialize agent with memory and token systems."""
+        # Use cross-platform temp directories if not specified
+        if memory_path is None:
+            memory_path = os.path.join(tempfile.gettempdir(), "ml_pgo_memory")
+        if token_path is None:
+            token_path = os.path.join(tempfile.gettempdir(), "ml_pgo_tokens")
+        
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
         if not self.api_key:
             raise ValueError("API key not provided and ANTHROPIC_API_KEY not set")

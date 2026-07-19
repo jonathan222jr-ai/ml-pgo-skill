@@ -14,6 +14,8 @@ benchmarks are processed.
 """
 
 import json
+import os
+import tempfile
 from typing import Dict, List, Optional
 from pathlib import Path
 from dataclasses import dataclass
@@ -52,8 +54,11 @@ class ResearchRunner:
     """
     
     def __init__(self, agent: EnhancedMLPGOAgent, 
-                 output_dir: str = "/tmp/ml_pgo_results"):
+                 output_dir: str = None):
         self.agent = agent
+        # Use cross-platform temp directory if not specified
+        if output_dir is None:
+            output_dir = os.path.join(tempfile.gettempdir(), "ml_pgo_results")
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         

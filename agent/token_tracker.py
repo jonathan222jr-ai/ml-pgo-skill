@@ -18,6 +18,8 @@ from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from datetime import datetime
 import logging
+import tempfile
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -185,9 +187,13 @@ class CCUsageIntegration:
 class TokenReporter:
     """Generates reports on token usage and compression."""
     
-    def __init__(self, storage_path: str = "/tmp/ml_pgo_tokens"):
+    def __init__(self, storage_path: str = None):
+        # Use cross-platform temp directory if not specified
+        if storage_path is None:
+            storage_path = os.path.join(tempfile.gettempdir(), "ml_pgo_tokens")
+        
         self.storage_path = Path(storage_path)
-        self.storage_path.mkdir(exist_ok=True)
+        self.storage_path.mkdir(parents=True, exist_ok=True)
         self.measurements: List[TokenMeasurement] = self._load_measurements()
     
     def _load_measurements(self) -> List[TokenMeasurement]:
