@@ -1,102 +1,54 @@
 ---
 name: optimization-suggester
-description: Suggest GPU kernel optimizations based on bottleneck diagnosis. Recommends concrete fixes ranked by impact and effort.
+description: Turn ranked DrGPUM memory findings into concrete source changes for CUDA or PyTorch code. Use after drg-profile-analyzer has produced findings and the user wants to know what to actually edit. Not for kernel-level or algorithmic speed tuning.
 ---
 
-# Skill 2: Optimization Suggester
+# Stage 2: Optimization Suggester
 
-**When to use:** After Skill 1 diagnoses bottleneck, to get specific optimization recommendations.
+**Input:** `findings.json` from `drg-profile-analyzer`, plus the application
+source.
 
-## Input: Bottleneck Diagnosis from Skill 1
+## Pick one finding
 
-You know:
-- Kernel name and runtime
-- Bottleneck type (memory-bound, compute-bound, launch-overhead)
-- Key metrics (SM%, bandwidth%)
+Highest `severity` that is **live at `memory_peak_kernel`**. Fix exactly one
+per iteration -- batching changes makes the re-profile uninterpretable.
 
-## Output: Ranked Recommendations
+## Locate it in source
 
-### For MEMORY-BOUND Kernels
+Findings identify a DrGPUM object id, not a line of code. Bridge the gap by:
 
-**Recommendation 1: Fix Memory Coalescing**
-- Impact: 9/10 (fixes scattered access)
-- Effort: 3/10 (requires understanding)
-- Score: 3.0 (HIGHEST PRIORITY)
-- Expected: 2-5x kernel speedup
+1. Matching `size_bytes` against tensor shapes x dtype in the model.
+2. Reading `torch_python_states.txt` / `torch_libunwind_backtrace.txt` if the
+   build has `REDSHOW_TORCH_SUBMEMORY_ANALYSIS` enabled -- these carry Python
+   frames.
+3. Correlating the alloc `op_id` against `kernel_list.txt` ordering to find
+   which phase of the program allocated it.
 
-Before (BAD - scattered):
-```cuda
-out[y * N + x] = in[x * N + y];
-```
+**State which method you used.** If none identifies the site, report the
+finding as unlocated and stop. Do not guess at a tensor.
 
-After (GOOD - coalesced):
-```cuda
-__shared__ float tile[32][32];
-tile[threadIdx.y][threadIdx.x] = in[y * N + x];
-__syncthreads();
-out[...] = tile[...];
-```
+## Fix table
 
-**Recommendation 2: Kernel Fusion**
-- Impact: 8/10 (eliminates memory roundtrips)
-- Effort: 5/10 (algorithmic changes)
-- Score: 1.6 (medium priority)
-- Expected: 1.5-2.5x speedup
+| Finding | Change |
+|---|---|
+| `NEVER_USED` | Delete the allocation. If it is a "just in case" scratch buffer, confirm no path uses it; if a rare branch needs it, allocate inside that branch. |
+| `LATE_FIRST_USE` | Sink the allocation to first use. Construct the tensor inside the loop or branch that consumes it instead of hoisting to setup. |
+| `DELAYED_FREE` | `del` at last use, and drop stale references held by a list, closure, or `self.` attribute. Narrowing the variable's scope is more robust. |
+| `NEVER_FREED` | Explicit free. Check for tensors accumulating across iterations -- appending a tensor that still carries its autograd graph is the usual cause; store `.detach()` or `.item()`. |
+| `REDUNDANT_H2D_COPY` | Hoist loop-invariant transfers out of the loop, or delete the dead one. If data really changes per iteration, use pinned memory + `.to(device, non_blocking=True)`. |
 
-Combine adjacent kernels to avoid writing intermediate results to global memory.
+## Every suggestion must state
 
-### For COMPUTE-BOUND Kernels
+1. The exact code change.
+2. Why it is semantics-preserving.
+3. How to verify correctness after applying it.
+4. Expected effect on `current_memory_peak`, in bytes, from the finding's own
+   `size_bytes` -- not an estimate you invented.
 
-**Recommendation 1: Increase Arithmetic Intensity**
-- Impact: 8/10 (more work per byte)
-- Effort: 2/10 (loop unrolling)
-- Score: 4.0 (VERY HIGH PRIORITY)
-- Expected: 2-3x speedup
+## Do not
 
-Before (low intensity):
-```cuda
-out[idx] = in[idx] + 1.0f;  // 1 FLOP per 4 bytes
-```
+- Suggest a fix whose benefit you cannot tie to a specific object id.
+- Predict a runtime speedup. DrGPUM cannot measure one.
+- Apply more than one fix before re-profiling.
 
-After (high intensity):
-```cuda
-float sum = 0.0f;
-for (int i = 0; i < 8; i++) {
-    float val = in[idx + i * stride];
-    sum += val * val + sin(val);  // Many FLOPs per byte
-}
-out[idx] = sum;
-```
-
-**Recommendation 2: Reduce Thread Divergence**
-- Impact: 6/10 (improves warp efficiency)
-- Effort: 2/10 (code refactoring)
-- Score: 3.0 (medium priority)
-- Expected: 1.5-2x speedup
-
-### For LAUNCH-OVERHEAD Kernels
-
-**Recommendation: Fuse Adjacent Kernels**
-- Impact: 9/10 (eliminates launch cost)
-- Effort: 3/10 (merging logic)
-- Score: 3.0 (HIGHEST PRIORITY)
-- Expected: 2-5x speedup (depends on % of time spent in launch)
-
-## How to Rank
-
-Priority Score = Impact / Effort
-
-Optimize in this order:
-1. Score > 3.0 (do first)
-2. Score 1.5-3.0 (do second)
-3. Score < 1.5 (do last if time)
-
-## Success Criteria
-
-✅ Bottleneck correctly matched to patterns
-✅ 3-5 optimizations recommended
-✅ Each ranked by priority score
-✅ Before/after code provided
-✅ Expected speedup quantified
-✅ Ready for benchmark-validator skill
-
+Next: `benchmark-validator`.

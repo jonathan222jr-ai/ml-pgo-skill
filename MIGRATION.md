@@ -105,16 +105,29 @@ byte-kernel budget so findings are comparable within a run.
 - `agent/examples/example_baseline.csv`, `example_optimized.csv` — synthetic
   data in the fabricated schema.
 
+## Migrated
+
+- `agent/drgpum/` — new, the real parser and detectors
+- `agent/SKILL.md` — rewritten for the real workflow
+- `agent/ml_pgo_agent.py` — rebuilt on `agent.drgpum`; three stages
+  (analyze / suggest / validate), Claude interprets findings but never
+  supplies metrics
+- `skills/enhanced-skills/{drg-profile-analyzer,optimization-suggester,benchmark-validator}/SKILL.md`
+
 ## Still carrying the fabricated schema
 
 These are **not yet migrated** and will produce meaningless output on real data:
 
-- `agent/ml_pgo_agent.py` — imports the removed parser
 - `agent/ml_pgo_agent_enhanced.py` — `KernelMetrics` built on sm/bandwidth
 - `agent/memory_system.py` — pattern library keyed on sm/bandwidth thresholds
 - `agent/token_tracker.py` — compression assumes kernel-timing rows
 - `agent/example_complete_workflow.py` — hardcoded fake metrics
-- `skills/enhanced-skills/{drg-profile-analyzer,optimization-suggester,benchmark-validator}/SKILL.md`
+- `agent/{README,QUICKSTART,INTEGRATION_GUIDE,REBUILT_ARCHITECTURE}.md`
+
+`memory_system.py` is the one that needs a design decision rather than a port:
+its entire pattern library is keyed on SM-utilization and bandwidth thresholds,
+so there is nothing to translate — the equivalent for memory PGO would be a
+library keyed on finding kind and allocation shape.
 
 ## Fixtures are synthetic until a real capture exists
 
