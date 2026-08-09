@@ -355,14 +355,23 @@ def detect_redundant_h2d(
     return findings
 
 
-def detect_peak_gap(profile: Profile) -> List[Finding]:
+def detect_peak_gap(
+    profile: Profile, min_bytes: int = DEFAULT_MIN_BYTES
+) -> List[Finding]:
     """DrGPUM's headline number: actual peak vs achievable peak.
 
     This is a whole-run finding rather than a per-object one, and it bounds how
     much the per-object findings can possibly recover.
+
+    Suppressed on runs whose peak underflowed the profiler's own u64 arithmetic
+    (real peak under 512 B) or whose peak is below `min_bytes`. Such a run is a
+    smoke test, not a workload -- reporting "100% of peak is recoverable" from
+    12 bytes would be technically true and completely useless.
     """
     gap = profile.peak_gap_bytes
-    if gap is None or gap <= 0:
+    if gap is None or gap <= 0 or profile.peak_underflowed:
+        return []
+    if (profile.current_memory_peak or 0) < min_bytes:
         return []
     fraction = profile.peak_waste_fraction or 0.0
     return [

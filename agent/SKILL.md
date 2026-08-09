@@ -75,13 +75,25 @@ uninterpretable.
 
 ### Step 3 — Locate it in source
 
-Findings identify a DrGPUM object id, not a line of code. To bridge that gap:
+Findings identify a DrGPUM object id, not a line of code. To bridge that gap,
+in order of reliability:
 
-1. Match the object's `size_bytes` against tensor shapes × dtype in the model.
-2. Use `torch_python_states.txt` / `torch_libunwind_backtrace.txt` if the build
-   has `REDSHOW_TORCH_SUBMEMORY_ANALYSIS` enabled — these carry Python frames.
-3. Otherwise correlate the alloc op_id against `kernel_list.txt` ordering to
-   find which phase of the program allocated it.
+1. **`memory_liveness.csv.context`** — the call path for every context id:
+
+   ```
+   95  Malloc  1 count(s)
+   Unknown:0	main#
+   Unknown:0	cudaMalloc#
+   ```
+
+   `Profile.call_stack_for(obj)` joins this automatically: object → alloc op_id
+   → context id → call stack. This is the primary method and needs no special
+   build flags.
+2. `torch_python_states.txt` / `torch_libunwind_backtrace.txt` if the build has
+   `REDSHOW_TORCH_SUBMEMORY_ANALYSIS` enabled — these add Python-level frames.
+3. Match the object's `size_bytes` against tensor shapes × dtype in the model.
+4. Correlate the alloc op_id against `kernel_list.txt` ordering to find which
+   phase of the program allocated it.
 
 State which of these you used. If none of them identifies the site,
 **say the object is unlocated and stop** — do not guess at a tensor.

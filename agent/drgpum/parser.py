@@ -133,6 +133,14 @@ class Profile:
     optimal_memory_peak: Optional[int] = None
     memory_peak_kernel: Optional[int] = None
     source_dir: Optional[Path] = None
+    #: True when current_memory_peak had to be unwrapped from a u64 underflow
+    #: in the profiler (real peak below 512 B). Such a run is too small for
+    #: the peak figures to mean anything.
+    peak_underflowed: bool = False
+    #: context id -> call stack, from memory_liveness.csv.context
+    contexts: Dict[int, List[str]] = field(default_factory=dict)
+    #: op_id -> context id, from memory_liveness.csv
+    op_contexts: Dict[int, int] = field(default_factory=dict)
 
     # -- headline numbers ---------------------------------------------------
 
@@ -172,6 +180,18 @@ class Profile:
             return 0
         return sum(1 for k in self.kernel_op_ids if start_op < k < end_op)
 
+    def call_stack_for(self, obj: "MemoryObject") -> List[str]:
+        """Call stack at the allocation site, or [] if unavailable.
+
+        Requires memory_liveness.csv.context, which gvprof writes alongside the
+        trace. This is how a finding becomes a source location.
+        """
+        alloc = obj.alloc_op
+        if alloc is None:
+            return []
+        ctx = self.op_contexts.get(alloc)
+        return self.contexts.get(ctx, []) if ctx is not None else []
+
     def total_allocated_bytes(self) -> int:
         return sum(o.size_bytes or 0 for o in self.objects.values())
 
@@ -193,12 +213,18 @@ _GROWTH_RE = re.compile(r"^(\d+)\((\w+)\):\s*(\d+)\s*B\s*$")
 # SUBALLOC/SUBFREE are written without a space before the ctx id -- see
 # output_ctx_node() in memory_liveness.cpp. The `\s*` is deliberate.
 _TRACE_RE = re.compile(r"^op_id:\s*(\d+),\s*([A-Z]+)\s*(-?\d+)\s*$")
+# `95  Malloc  1 count(s)` in memory_liveness.csv.context
+_CTX_HEADER_RE = re.compile(r"^(\d+)\s+(\w+)\s+\d+\s+count\(s\)\s*$")
 
 
 def _read(path: Path) -> Optional[List[str]]:
     if not path.is_file():
         return None
     return path.read_text(errors="replace").splitlines()
+
+
+#: 2**64 -- DrGPUM writes u64 values, which can wrap. See below.
+_U64 = 1 << 64
 
 
 def _parse_peak_header(lines: List[str], profile: Profile) -> None:
@@ -213,6 +239,14 @@ def _parse_peak_header(lines: List[str], profile: Profile) -> None:
         elif key == "optimal_memory_peak":
             profile.optimal_memory_peak = value
         elif key == "current_memory_peak":
+            # DrGPUM prints `_current_memory_peak - 512` as an unsigned 64-bit
+            # value (output_ctx_node in memory_liveness.cpp). When the true peak
+            # is below 512 B that subtraction underflows and wraps to ~1.8e19 --
+            # observed on the upstream vectorAdd sample, whose real peak is 12 B.
+            # Unwrap it rather than reporting 16 exabytes.
+            if value >= (1 << 63):
+                value = value - _U64 + 512
+                profile.peak_underflowed = True
             profile.current_memory_peak = value
 
 
@@ -267,11 +301,50 @@ def parse_growth_sequence(lines: List[str], profile: Profile) -> None:
 def parse_op_trace(lines: List[str], profile: Profile) -> None:
     """`memory_liveness.csv`: peak header, then `op_id: <n>, <OP> <ctx_id>`.
 
-    Only the peak header is authoritative here; the per-op lines duplicate
-    memory_liveness.txt but key on context id rather than object id, so we use
-    this file purely for the summary numbers.
+    The per-op lines duplicate memory_liveness.txt, but they carry the *context
+    id* that memory_liveness.txt does not -- which is the join key into
+    memory_liveness.csv.context and therefore into a call stack.
     """
     _parse_peak_header(lines, profile)
+    for line in lines:
+        m = _TRACE_RE.match(line.strip())
+        if m:
+            profile.op_contexts[int(m.group(1))] = int(m.group(3))
+
+
+def parse_context_file(lines: List[str], profile: Profile) -> None:
+    """`memory_liveness.csv.context` -- call path per context id.
+
+        95  Malloc  1 count(s)
+        Unknown:0<TAB>main#
+        Unknown:0<TAB>cudaMalloc#
+
+    This is what lets a finding name a source location instead of just an
+    object id. Frames are listed innermost-last in the file; we keep file order.
+    """
+    ctx_id: Optional[int] = None
+    frames: List[str] = []
+
+    def flush():
+        if ctx_id is not None and frames:
+            profile.contexts[ctx_id] = list(frames)
+
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            flush()
+            ctx_id, frames = None, []
+            continue
+        header = _CTX_HEADER_RE.match(line)
+        if header:
+            flush()
+            ctx_id, frames = int(header.group(1)), []
+            continue
+        if ctx_id is not None:
+            frame = line.strip().rstrip("#").strip()
+            if frame:
+                frames.append(frame)
+    flush()
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +380,7 @@ def parse_profile(output_dir) -> Profile:
         ("kernel_list.txt", parse_kernel_list),
         ("memory_growth_sequence.txt", parse_growth_sequence),
         ("memory_liveness.csv", parse_op_trace),
+        ("memory_liveness.csv.context", parse_context_file),
     ):
         lines = _read(path / name)
         if lines is not None:

@@ -192,3 +192,65 @@ def test_every_finding_answers_all_three_questions(profile):
         assert f.harm.strip(), f"{f.kind} has no harm statement"
         assert f.fix.strip(), f"{f.kind} has no fix"
         assert f.to_dict()["size_human"]
+
+
+# ---------------------------------------------------------------------------
+# Real profiler output.
+#
+# Captured on an RTX 3090 from the upstream vectorAdd.f32 sample:
+#     gvprof -v -e memory_liveness ./vectorAdd
+# Tiny (3 objects, 1 kernel, 4 B each) but REAL -- these assertions are what
+# prove the formats were derived correctly rather than plausibly.
+# ---------------------------------------------------------------------------
+
+REAL = Path(__file__).parent / "fixtures" / "real_vectoradd"
+
+pytestmark_real = pytest.mark.skipif(
+    not (REAL / "memory_liveness.txt").is_file(), reason="real fixture not present"
+)
+
+
+@pytest.fixture(scope="module")
+def real():
+    return parse_profile(REAL)
+
+
+@pytestmark_real
+def test_real_profile_parses(real):
+    assert len(real.objects) == 3
+    assert len(real.kernel_ops) == 1
+
+
+@pytestmark_real
+def test_real_op_ids_exceed_64bit_signed_range(real):
+    # DrGPUM seeds op_ids at 2**63 + n. Anything storing these as int64 breaks.
+    assert min(real.objects) > 2**63
+
+
+@pytestmark_real
+def test_real_op_sequence(real):
+    obj = real.objects[min(real.objects)]
+    assert [o.op for o in obj.ops] == ["ALLOC", "COPYT", "FREE"]
+    assert obj.size_bytes == 4
+
+
+@pytestmark_real
+def test_real_peak_underflow_is_unwrapped(real):
+    # The file literally contains current_memory_peak: 18446744073709551116,
+    # which is (12 - 512) wrapped to unsigned 64-bit by output_ctx_node().
+    assert real.peak_underflowed is True
+    assert real.current_memory_peak == 12  # agrees with memory_growth_sequence
+
+
+@pytestmark_real
+def test_real_peak_gap_suppressed_on_underflowed_run(real):
+    assert detect_peak_gap(real) == []
+
+
+@pytestmark_real
+def test_real_call_stack_attribution(real):
+    obj = real.objects[min(real.objects)]
+    stack = real.call_stack_for(obj)
+    assert stack, "no call stack -- memory_liveness.csv.context not joined"
+    assert any("cudaMalloc" in f for f in stack)
+    assert any("main" in f for f in stack)

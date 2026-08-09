@@ -56,6 +56,13 @@ def format_report(profile: Profile, findings: List[Finding], top: int = 10) -> s
     if profile.memory_peak_kernel is not None:
         add(f"  Peak reached at   : kernel {profile.memory_peak_kernel}")
 
+    if profile.peak_underflowed:
+        add("")
+        add("  ! This run's peak underflowed DrGPUM's own u64 arithmetic")
+        add("    (output_ctx_node subtracts 512 from a peak below 512 B).")
+        add("    Peak figures are unwrapped above but the run is too small")
+        add("    to draw conclusions from. Profile a real workload.")
+
     add("")
     if not findings:
         add("  No inefficiencies above threshold. Lower --min-bytes or")
