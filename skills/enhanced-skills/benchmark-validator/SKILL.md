@@ -1,114 +1,66 @@
 ---
 name: benchmark-validator
-description: Validate GPU kernel optimizations by benchmarking and profiling. Verify speedup, correctness, and confirm bottleneck was fixed.
+description: Compare before-and-after DrGPUM profiles to verify a memory optimization actually worked, and decide whether to iterate or stop. Use after applying a fix and re-running the profiler. Not for measuring runtime speedup -- DrGPUM has no timing data.
 ---
 
-# Skill 3: Benchmark Validator
+# Stage 3: Benchmark Validator
 
-**When to use:** After optimization implemented, to validate improvements with hard numbers.
+**Input:** two DrGPUM output directories captured with **identical workload
+configuration** -- same batch size, same input data, same model. A comparison
+across different configurations measures nothing.
 
-## Workflow
+## Correctness first
 
-1. Validate Correctness
-2. Benchmark Baseline Kernel
-3. Benchmark Optimized Kernel
-4. Re-profile with DrGPUM
-5. Generate Comparison Report
+**Verify the program still produces correct results before looking at memory.**
+Run the application's own tests, or diff output tensors against the pre-change
+run within tolerance.
 
-## Step 1: Correctness Validation
+A memory reduction that changes results is not an optimization. If correctness
+fails, revert and record the finding as `rejected: breaks correctness` -- the
+finding was wrong about that object's lifetime, and that is itself a result
+worth writing down.
 
-Before benchmarking, verify outputs match:
-
-```python
-import torch
-
-baseline_output = baseline_kernel(inputs)
-optimized_output = optimized_kernel(inputs)
-
-match = torch.allclose(baseline_output, optimized_output, rtol=1e-5, atol=1e-5)
-
-if match:
-    print("✓ Correctness check PASSED")
-else:
-    print("✗ Correctness check FAILED")
-    print(f"Max difference: {(baseline_output - optimized_output).abs().max()}")
-```
-
-**STOP if correctness fails. Fix the bug first.**
-
-## Step 2: Benchmark Baseline
-
-```python
-import torch
-
-times = []
-for _ in range(10):
-    start_event = torch.cuda.Event(enable_timing=True)
-    end_event = torch.cuda.Event(enable_timing=True)
-    
-    start_event.record()
-    baseline_kernel(inputs)
-    end_event.record()
-    torch.cuda.synchronize()
-    
-    times.append(start_event.elapsed_time(end_event))
-
-baseline_mean = sum(times) / len(times)
-print(f"Baseline: {baseline_mean:.3f} ms")
-```
-
-## Step 3: Benchmark Optimized
-
-Same as baseline but with `optimized_kernel()`.
-
-## Step 4: Re-profile with DrGPUM
+## Compare
 
 ```bash
-# Profile baseline
-drg -o baseline_profile.csv python baseline_script.py
-
-# Profile optimized
-drg -o optimized_profile.csv python optimized_script.py
+python -m agent.ml_pgo_agent --baseline before/ --optimized after/
 ```
 
-## Step 5: Generate Report
-OPTIMIZATION VALIDATION REPORT
-═════════════════════════════════════════
-Optimization: Memory Coalescing Fix
-CORRECTNESS: ✓ PASS
-Max difference: 1.2e-6 (within tolerance)
-LOCAL KERNEL SPEEDUP:
-Baseline:    50.2 ± 0.3 ms
-Optimized:   33.5 ± 0.2 ms
-Speedup:     1.50x ✓
-END-TO-END APPLICATION SPEEDUP:
-Baseline:    102.0 ± 1.2 ms
-Optimized:   84.2 ± 0.8 ms
-Speedup:     1.22x ✓
-PROFILE COMPARISON:
-Metric               Baseline  Optimized  Change
-───────────────────────────────────────────────
-matmul SM Util       45%       68%        +23pp ✓
-matmul Bandwidth     85%       72%        -13pp ✓
-matmul Time          50.2ms    33.5ms     -33% ✓
-VALIDATION:
-✓ Correctness confirmed
-✓ Kernel speedup matches prediction
-✓ SM utilization improved
-✓ Bottleneck characteristic changed
-✓ Ready for next optimization or deployment
+Reports:
 
-## Success Criteria
+- `current_memory_peak` before vs after, in bytes and percent
+- which findings were resolved
+- which findings are new (a fix can introduce one)
 
-✅ Correctness validation passed
-✅ Local kernel speedup measured
-✅ End-to-end application speedup measured
-✅ Profile re-run and compared
-✅ Bottleneck actually fixed (evidence in profile)
-✅ Report generated with before/after metrics
+The peak delta, measured the same way on both runs, is the result. Report it as
+bytes, not as a ratio alone.
 
-## Next Steps
+## Termination clauses
 
-- If speedup achieved: Celebrate! Consider next optimization.
-- If no speedup: Hypothesis was wrong, revisit Skill 1.
-- If partial speedup: Good progress, continue optimizing.
+Stop and report when any of these holds. Hitting one is a successful outcome.
+
+1. Peak reduction **< 2%** on the last iteration -- below run-to-run noise.
+2. `current_memory_peak` within **10%** of `optimal_memory_peak` -- what remains
+   is allocator behaviour, not program structure.
+3. **Three consecutive iterations** with no accepted fix.
+4. **Correctness failed twice** on the same finding.
+5. **No finding above 1% severity** remains.
+6. The object cannot be located in source.
+
+## Record every iteration
+
+Append one line to the ledger, never edit a previous one:
+
+```
+iteration, finding kind, object id, action taken, peak before, peak after, correctness pass/fail
+```
+
+This is the experimental record. Rejected fixes stay in it -- "we tried X and
+it broke correctness" is a finding, and the writeup is built from this file.
+
+## Do not
+
+- Report a memory reduction without stating that correctness was checked.
+- Claim a speedup. DrGPUM measures bytes, not time; an end-to-end timing claim
+  needs a separate timed benchmark run outside the profiler.
+- Compare runs with different workload configuration.

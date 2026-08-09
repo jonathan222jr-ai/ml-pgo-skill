@@ -1,358 +1,190 @@
 ---
-name: ml-pgo-with-claude-api
-description: AI-powered end-to-end ML-PGO workflow using Claude API for profile analysis, optimization suggestions, and benchmark validation.
+name: drgpum-memory-pgo
+description: Find, quantify, and fix GPU memory inefficiencies in CUDA/PyTorch applications using DrGPUM memory_liveness profiles. Use when the user has a DrGPUM output directory, wants to reduce peak GPU memory, is hitting CUDA out-of-memory, or wants to raise batch size on fixed hardware. Not for kernel timing, SM occupancy, or instruction-level tuning -- DrGPUM records no timing counters; use Nsight Compute for those.
 ---
 
-# Master Skill: ML-PGO with Claude API Integration
+# DrGPUM Memory-PGO
 
-An intelligent GPU optimization pipeline powered by Claude AI. Automates the complete workflow from profiling to optimization validation.
+Profile-guided optimization for **GPU memory**, not GPU time.
 
-## The Three-Skill Pipeline
+DrGPUM answers one question well: *which bytes are resident on the device
+without earning their place there?* Every workflow below is built on that and
+nothing else. If a question is about how fast a kernel runs, this skill is the
+wrong tool — say so and stop.
 
-```
-Your GPU Code (CUDA/PyTorch)
-    ↓
-Profile with DrGPUM
-    ↓
-SKILL 1: Profile Analysis
-  └─ Parse profile data
-  └─ Identify hotspot kernels
-  └─ Classify bottleneck types (Memory-Bound, Compute-Bound, Launch-Overhead)
-  └─ Claude analyzes and provides diagnosis
-    ↓
-SKILL 2: Optimization Suggestions
-  └─ Claude recommends specific optimizations
-  └─ Ranks by Impact/Effort ratio
-  └─ Provides expected speedups and implementation guidance
-    ↓
-SKILL 3: Benchmark Validation (if optimized profile available)
-  └─ Compare baseline vs optimized metrics
-  └─ Claude assesses speedup significance
-  └─ Identifies bottleneck shifts
-  └─ Recommends next steps
-    ↓
-Decision: Iterate or Ship
-```
+## What DrGPUM actually produces
 
-## Quick Start
-
-### 1. Set Your API Key
+Run:
 
 ```bash
-# Option A: Environment variable (recommended)
-export ANTHROPIC_API_KEY=sk-...
-
-# Option B: Pass as command-line argument
-python ml_pgo_agent.py --api-key sk-... --baseline profile.csv
+gvprof -v -e memory_liveness ./your_app
 ```
 
-### 2. Analyze a Baseline Profile
+Output is a **directory of plain-text files**, not a CSV table:
+
+| File | Contents |
+|---|---|
+| `memory_liveness.txt` | per-object op list: `[<object_id>]: <op_id>(<op_enum>), ...` |
+| `memory_size_list.txt` | `op_id=<object_id>, size=<bytes>`, size-descending |
+| `kernel_list.txt` | `<op_id>, <ctx_id>` — one line per kernel launch |
+| `memory_liveness.csv` | **not CSV.** Peak summary + `op_id: <n>, ALLOC <ctx>` trace |
+| `memory_growth_sequence.txt` | peak summary + running-total timeline |
+| `operation_stream_info.txt` | the trace again, annotated with CUDA stream ids |
+
+Op enum (`redshow/include/analysis/memory_liveness.h:110`):
+`0 ALLOC · 1 SET · 2 COPYT (H2D) · 3 COPYF (D2H) · 4 ACCESS · 5 FREE · 6 SUBALLOC · 7 SUBFREE`
+
+The peak summary carried in two of those files is the headline:
+
+```
+memory_peak_kernel: 214
+optimal_memory_peak: 402653184 B
+current_memory_peak: 1140850688 B
+```
+
+**`current − optimal` is the recoverable memory.** It bounds everything this
+skill can achieve on a given run.
+
+### Two things DrGPUM does not have
+
+- **No timing.** No `runtime_ms`, no SM utilisation, no bandwidth percentage.
+  Any analysis quoting those numbers from a DrGPUM run is fabricated.
+- **No wall clock at all.** `op_id` orders events but its magnitude is
+  meaningless. Kernel-launch count is the only usable clock, which is why idle
+  spans here are measured in kernel launches.
+
+## Workflow
+
+### Step 1 — Parse and rank. Never skip.
 
 ```bash
-python ml_pgo_agent.py --baseline baseline_profile.csv
+python -m agent.drgpum <profile_dir> --json findings.json
 ```
 
-**What happens:**
-- ✓ Parses your DrGPUM CSV output
-- ✓ Claude analyzes bottleneck patterns
-- ✓ Generates specific optimization recommendations
-- ✓ Saves results to `pgo_results.json`
+Read `findings.json`. Do not form a hypothesis before reading it. Each finding
+already carries `evidence` / `harm` / `fix`.
 
-### 3. Validate Optimized Code
+### Step 2 — Pick one finding
+
+Take the highest-severity finding that is **live at `memory_peak_kernel`**.
+Only allocations resident at the peak can lower the peak; fixing a large
+DELAYED_FREE that lives entirely after the high-water mark changes nothing.
+
+Fix exactly one finding per iteration. Batching changes makes the re-profile
+uninterpretable.
+
+### Step 3 — Locate it in source
+
+Findings identify a DrGPUM object id, not a line of code. To bridge that gap,
+in order of reliability:
+
+1. **`memory_liveness.csv.context`** — the call path for every context id:
+
+   ```
+   95  Malloc  1 count(s)
+   Unknown:0	main#
+   Unknown:0	cudaMalloc#
+   ```
+
+   `Profile.call_stack_for(obj)` joins this automatically: object → alloc op_id
+   → context id → call stack. This is the primary method and needs no special
+   build flags.
+2. `torch_python_states.txt` / `torch_libunwind_backtrace.txt` if the build has
+   `REDSHOW_TORCH_SUBMEMORY_ANALYSIS` enabled — these add Python-level frames.
+3. Match the object's `size_bytes` against tensor shapes × dtype in the model.
+4. Correlate the alloc op_id against `kernel_list.txt` ordering to find which
+   phase of the program allocated it.
+
+State which of these you used. If none of them identifies the site,
+**say the object is unlocated and stop** — do not guess at a tensor.
+
+### Step 4 — Apply the fix
+
+| Finding | Fix |
+|---|---|
+| `NEVER_USED` | Delete the allocation outright |
+| `LATE_FIRST_USE` | Sink the allocation to first use; construct lazily |
+| `DELAYED_FREE` | `del` at last use; narrow scope; drop stale references |
+| `NEVER_FREED` | Explicit free; check for tensors accumulating in a list across iterations (store `.detach()` / `.item()`) |
+| `REDUNDANT_H2D_COPY` | Hoist loop-invariant transfers; pinned memory + `non_blocking=True` |
+| `PEAK_MEMORY_GAP` | Not directly actionable — it's the budget the others draw down |
+
+### Step 5 — Verify correctness before performance
+
+Run the application's own tests, or compare output tensors against the
+pre-change run within tolerance. **A memory reduction that changes results is
+not an optimization.** If correctness fails, revert and mark the finding
+`rejected: breaks correctness`.
+
+### Step 6 — Re-profile and compare
 
 ```bash
-python ml_pgo_agent.py \
-  --baseline baseline_profile.csv \
-  --optimized optimized_profile.csv
+gvprof -v -e memory_liveness ./your_app     # into a new directory
+python -m agent.drgpum <new_dir> --json after.json
 ```
 
-**What happens:**
-- ✓ Compares before/after metrics
-- ✓ Claude validates the improvements
-- ✓ Identifies which bottlenecks were fixed
-- ✓ Recommends further optimizations or declares success
+Report the delta in `current_memory_peak`. That number, measured the same way
+before and after, is the result.
 
-## Skills Breakdown
+## Termination clauses
 
-### SKILL 1: Profile Analysis (`analyze_profile()`)
+Stop and report. Do not continue iterating when any of these holds:
 
-**Trigger:** User has DrGPUM CSV output and wants to understand it.
+1. **Peak reduction < 2%** on the last iteration — below run-to-run noise.
+2. **`current_memory_peak` within 10% of `optimal_memory_peak`** — the
+   remaining gap is allocator behaviour, not program structure.
+3. **Three consecutive iterations with no accepted fix.**
+4. **Correctness check fails twice** on the same finding — the finding is
+   wrong about the object's lifetime; record why and move on.
+5. **No finding above severity 1%** remains.
+6. **The object cannot be located in source** (Step 3) — report it as an
+   unlocated finding rather than editing speculatively.
 
-**Input:** DrGPUM profile CSV with columns:
-```
-kernel_name,runtime_ms,sm_utilization_%,memory_bandwidth_%
-matmul_kernel,50.0,45,85
-softmax_kernel,25.0,30,20
-layernorm_kernel,15.0,35,25
-```
+Hitting a termination clause is a successful outcome and gets reported as one.
 
-**Process:**
-1. Parse CSV and extract metrics
-2. Classify bottleneck type for each kernel:
-   - **MEMORY_BOUND**: bandwidth > 70% AND sm_util < 60%
-   - **COMPUTE_BOUND**: bandwidth < 50% AND sm_util < 50%
-   - **LAUNCH_OVERHEAD**: sm_util < 30% (many small kernels)
-   - **BALANCED**: Other combinations
-3. Sort kernels by runtime impact
-4. Query Claude to analyze patterns and diagnose root causes
+## Memory (what to carry between iterations)
 
-**Output:**
-- Detailed bottleneck analysis
-- Per-kernel diagnosis with specific metrics
-- Root cause explanations
-- Critical observations for optimization
+**Ledger — append only, never edit.** One line per iteration:
+`iteration, finding kind, object id, action taken, peak before, peak after, correctness pass/fail`.
+This is the experimental record. It is what the writeup is built from.
 
-### SKILL 2: Optimization Suggestions (`suggest_optimizations()`)
+**View — recompute, never trust a stale copy.** Parsed profiles and rankings.
+Re-derive from the profile directory each iteration; a profile from two fixes
+ago describes a program that no longer exists.
 
-**Trigger:** After analyzing profile, user wants actionable recommendations.
+**Policy — the accumulating lesson.** Which fix kinds worked on this codebase,
+which allocation sites resisted, which findings were false positives and why.
+Consult this before Step 2 to avoid re-attempting a known dead end.
 
-**Process:**
-1. Provide Claude with profile summary and analysis
-2. Request ranked optimization recommendations
-3. Include expected speedups and implementation difficulty
+Do not re-read the whole conversation to answer "what did we already try" —
+read the ledger.
 
-**Output:**
-- Specific optimization techniques (not generic advice)
-- Expected speedup estimates
-- Difficulty ratings (Easy/Medium/Hard)
-- Pseudocode examples or kernel patterns
-- Ranked by Impact/Effort ratio
+## Reporting a finding
 
-**Examples of good suggestions:**
-- "Use shared memory instead of global memory for this matmul (expected 1.5-2x, Easy)"
-- "Fuse these three kernels to reduce launch overhead (expected 1.2x, Medium)"
-- "Apply tensor core operations via cuBLAS (expected 3-5x, Medium)"
+Every reported inefficiency must answer three questions, in this order. A
+finding missing any of them is not ready to report:
 
-### SKILL 3: Benchmark Validation (`validate_results()`)
+1. **What** — object id, size, and the op sequence proving the claim.
+2. **Why harmful** — bytes × kernel launches idle, and what that costs
+   concretely (peak memory, achievable batch size, OOM risk).
+3. **How fixed** — the source change made, plus the measured before/after peak.
 
-**Trigger:** User has optimized code and new profile, wants validation.
+## Common failure modes
 
-**Input:** Baseline and optimized profile CSVs
+- **Treating `memory_liveness.csv` as CSV.** It is a text trace. Parsing it as
+  columns is what produced the fictional kernel-timing schema this skill
+  replaced.
+- **Reporting a peak drop without a correctness check.** Freeing memory the
+  program still needed shows a beautiful profile and wrong answers.
+- **Optimizing objects not live at the peak.** Real reduction, zero effect on
+  the number that matters.
+- **Fixing several findings at once.** The re-profile then attributes nothing.
+- **Comparing runs with different batch sizes or input data.** Only compare
+  profiles captured with identical workload configuration.
 
-**Process:**
-1. Compare metrics side-by-side
-2. Calculate per-kernel and overall speedups
-3. Detect bottleneck type shifts (e.g., Memory → Compute)
-4. Query Claude to assess quality and significance of improvements
-5. Get recommendations for next steps
+## Reference
 
-**Output:**
-- Overall speedup achieved
-- Per-kernel comparison with speedups
-- Bottleneck reclassification (did we fix the right thing?)
-- Assessment of diminishing returns
-- Recommendations to iterate or ship
-
-## Golden Rules
-
-1. **Profile First** - Never guess about performance. Always collect data.
-2. **Diagnose Carefully** - Match observations to known bottleneck patterns.
-3. **Validate Always** - Measure before/after. Optimization without measurement is just guessing.
-4. **Rank by Priority** - Use Impact/Effort to find the best bang-for-buck optimizations.
-5. **Stop When Returns Diminish** - If speedup < 5%, the optimization probably isn't worth it.
-
-## Bottleneck Types Explained
-
-| Type | Indicators | Root Causes | Typical Fixes |
-|------|-----------|-------------|--------------|
-| **MEMORY_BOUND** | High BW %, Low SM % | Inefficient memory access patterns | Shared memory, coalescing, tiling |
-| **COMPUTE_BOUND** | Low BW %, Low SM % | Insufficient parallelism or low FLOPs/byte | Increase parallelism, better algorithms |
-| **LAUNCH_OVERHEAD** | Many small kernels | Kernel launch cost dominates | Fuse kernels, batching |
-| **BALANCED** | Moderate all metrics | Well-optimized kernel | Already good, look for algorithmic improvements |
-
-## File Structure
-
-```
-ml-pgo-agent-enhanced/
-├── SKILL.md                    # This file - skill definition
-├── ml_pgo_agent.py            # Main agent (import & run this)
-├── requirements.txt            # Python dependencies
-├── helpers/
-│   ├── parse_drgpum_csv.py    # CSV parsing utilities
-│   └── benchmark_runner.py    # Profiling automation (optional)
-├── examples/
-│   ├── example_baseline.csv   # Sample DrGPUM output
-│   └── example_optimized.csv  # Sample optimized profile
-└── docs/
-    └── TROUBLESHOOTING.md     # Common issues & fixes
-```
-
-## Setup & Dependencies
-
-### Requirements
-
-```bash
-pip install -r requirements.txt
-```
-
-**Key dependencies:**
-- `anthropic>=0.39.0` - Claude API client
-- Python 3.8+
-
-### Get Your API Key
-
-1. Go to https://console.anthropic.com
-2. Create/use an account (free trial available)
-3. Get your API key from the dashboard
-4. Set it: `export ANTHROPIC_API_KEY=sk-...`
-
-## Usage Examples
-
-### Example 1: Simple Profile Analysis
-
-```bash
-python ml_pgo_agent.py --baseline my_profile.csv
-```
-
-Output:
-- Console output with profile summary
-- Claude's analysis of bottlenecks
-- Optimization suggestions ranked by impact
-- Results saved to `pgo_results.json`
-
-### Example 2: Before/After Comparison
-
-```bash
-python ml_pgo_agent.py \
-  --baseline baseline.csv \
-  --optimized optimized.csv \
-  --output my_results.json
-```
-
-Output:
-- Speedup metrics per kernel
-- Bottleneck shift analysis
-- Claude's assessment of optimization quality
-- Recommendations for further improvements
-
-### Example 3: Using Environment Variable
-
-```bash
-export ANTHROPIC_API_KEY=sk-proj-...
-python ml_pgo_agent.py --baseline profile.csv
-```
-
-### Example 4: Custom Model
-
-```bash
-python ml_pgo_agent.py \
-  --baseline profile.csv \
-  --model claude-opus-4-1
-```
-
-## Python API
-
-Use the agent programmatically in your own scripts:
-
-```python
-from ml_pgo_agent import MLPGOAgent
-
-# Initialize
-agent = MLPGOAgent(api_key="sk-...")
-
-# Run full pipeline
-results = agent.run_full_pipeline(
-    baseline_csv="baseline.csv",
-    optimized_csv="optimized.csv"
-)
-
-# Or use individual skills
-analysis = agent.analyze_profile("baseline.csv")
-suggestions = agent.suggest_optimizations(analysis)
-validation = agent.validate_results("baseline.csv", "optimized.csv")
-
-# Access Claude's insights
-print(analysis["claude_analysis"])
-print(suggestions["suggestions"])
-print(validation["claude_assessment"])
-```
-
-## Understanding the Output
-
-### pgo_results.json
-
-```json
-{
-  "analysis": {
-    "profile_summary": {
-      "total_runtime_ms": 150.5,
-      "top_kernels": [
-        {
-          "name": "matmul_kernel",
-          "runtime_ms": 75.2,
-          "sm_utilization": 45,
-          "memory_bandwidth": 85,
-          "bottleneck_type": "MEMORY_BOUND"
-        }
-      ]
-    },
-    "claude_analysis": "Claude's detailed bottleneck diagnosis..."
-  },
-  "suggestions": {
-    "suggestions": "Claude's ranked optimization recommendations..."
-  },
-  "validation": {
-    "comparison_summary": {
-      "overall_speedup": 1.85,
-      "kernel_results": [...]
-    },
-    "claude_assessment": "Assessment of optimization quality..."
-  }
-}
-```
-
-## When to Use Each Skill
-
-| Situation | Skill | Command |
-|-----------|-------|---------|
-| New profiling data, need to understand bottlenecks | #1 | `--baseline profile.csv` |
-| Want specific optimization recommendations | #2 | (Automatic after #1) |
-| Have optimized code, want validation | #3 | `--baseline baseline.csv --optimized optimized.csv` |
-| Iterating multiple optimization attempts | All 3 | Run multiple times with different profiles |
-
-## Tips & Best Practices
-
-- **Run baseline first:** Always establish a solid baseline profile before starting optimizations.
-- **Profile with realistic data:** Use actual data sizes and workloads, not tiny test inputs.
-- **Measure after each change:** Don't batch multiple optimizations - profile each individually to understand impact.
-- **Trust the data, not intuition:** The profile reveals the truth; follow the numbers.
-- **Use the agent iteratively:** After implementing Suggestion #1, re-profile and analyze again.
-- **Save results:** The JSON output is valuable for tracking progress across optimization iterations.
-
-## Troubleshooting
-
-**Q: "API key not found" error**
-```bash
-# Set it:
-export ANTHROPIC_API_KEY=sk-...
-# Or pass it:
-python ml_pgo_agent.py --api-key sk-... --baseline profile.csv
-```
-
-**Q: "Invalid CSV format" error**
-- Ensure CSV has headers: `kernel_name,runtime_ms,sm_utilization_%,memory_bandwidth_%`
-- Check for extra whitespace or special characters in kernel names
-
-**Q: Claude gives vague suggestions**
-- Provide more context: Use both baseline and optimized profiles
-- Claude works better with complete data
-
-**Q: How much does this cost?**
-- Each analysis uses ~1000-2000 tokens (Claude API pricing: $3 per 1M input tokens)
-- A full pipeline with analysis, suggestions, and validation: ~$0.01-0.05 per run
-
-## References
-
-This skill builds on the agent skills concept from:
-- https://github.com/mit-han-lab/ncu-report-skill
-- https://github.com/addyosmani/agent-skills
-- https://github.com/VoltAgent/awesome-agent-skills
-- https://mcpservers.org/agent-skills
-
-## Next Steps
-
-1. ✓ Set your `ANTHROPIC_API_KEY`
-2. ✓ Run `python ml_pgo_agent.py --baseline <your_profile.csv>`
-3. ✓ Implement Claude's top optimization suggestion
-4. ✓ Re-profile and validate improvements
-5. ✓ Iterate until diminishing returns
+- Mao Lin, Keren Zhou, Pengfei Su. *DrGPUM: Guiding Memory Optimization for
+  GPU-accelerated Applications.* ASPLOS '23. https://doi.org/10.1145/3582016.3582044
+- Parser and detector implementation: `agent/drgpum/`
+- Format derivation: `redshow/src/analysis/memory_liveness.cpp`, `output_*` functions
