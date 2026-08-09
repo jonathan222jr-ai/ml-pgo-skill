@@ -70,6 +70,15 @@ def profile(
     run_dir = Path(runs_dir) / label
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    # gvprof writes gvprof-measurements/ into the working directory, so we run
+    # from run_dir to keep runs separated. That reinterprets every relative path
+    # in `command` against run_dir, which silently breaks the common case
+    # (`python3 train.py` becoming runs/baseline/train.py). Resolve arguments
+    # that name an existing file against the *caller's* cwd first.
+    command = [
+        str(Path(arg).resolve()) if Path(arg).is_file() else arg for arg in command
+    ]
+
     # gvprof refuses to overwrite these, and a stale pair silently corrupts the
     # next run's results.
     for stale in ("gvprof-measurements", "gvprof-database"):
@@ -95,6 +104,26 @@ def profile(
             f"See {log}. A run that produces no analysis directory usually "
             f"means the workload made no CUDA allocations, or hpcrun failed to "
             f"attach."
+        )
+
+    # The directory appears as soon as redshow initialises, before it has
+    # flushed anything -- so its existence alone proves nothing. gvprof also
+    # exits 0 after an hpcrun segfault. Require actual content, and surface the
+    # profiler's own log, or the caller gets "No memory objects found" from the
+    # parser much later with no clue why.
+    liveness = out / "memory_liveness.txt"
+    if not liveness.is_file() or liveness.stat().st_size == 0:
+        tail = ""
+        if log.is_file():
+            lines = log.read_text(errors="replace").strip().splitlines()
+            tail = "\n  ".join(lines[-4:])
+        raise FileNotFoundError(
+            f"{out} is empty -- the profiler started but produced no data "
+            f"(gvprof exit {proc.returncode}).\n"
+            f"Last lines of {log}:\n  {tail}\n"
+            f"Common causes: the workload failed to start (check the path), "
+            f"hpcrun segfaulted, or CUPTI could not attach because another "
+            f"profiler holds the GPU."
         )
     return out
 
