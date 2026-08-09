@@ -1,180 +1,158 @@
-# ML-PGO Research Project
+# ML-PGO: agent-guided GPU memory optimization with DrGPUM
 
-A comprehensive research project combining Claude AI agents with Profile-Guided Optimization (PGO) profiling for machine learning workloads.
+An LLM agent skill that finds memory inefficiencies in CUDA and PyTorch
+applications, explains why they cost something, proposes a source-level fix,
+and verifies the fix by re-profiling.
 
-## Project Structure
+Built on [DrGPUM](https://github.com/Lin-Mao/DrGPUM) (Lin, Zhou, Su — ASPLOS '23),
+a memory profiler for NVIDIA GPUs.
 
-This repository consolidates three complementary components:
+## What this does, and what it does not
 
-```
-ml-pgo-research/
-├── agent/                      # Main Claude AI Agent (ml-pgo-agent-v1)
-│   ├── ml_pgo_agent.py        # Core agent implementation
-│   ├── README.md              # Agent-specific documentation
-│   ├── SKILL.md               # Agent skill definitions
-│   ├── REBUILD_SUMMARY.md     # Build and rebuild procedures
-│   ├── QUICKSTART.md          # Quick start guide
-│   ├── helpers/               # Helper utilities
-│   ├── examples/              # Usage examples
-│   ├── requirements.txt       # Python dependencies
-│   └── pgo_results.json       # Sample PGO results
-│
-├── profiler-base/             # Base DRGPUM Profiler (ml-pgo-skill)
-│   ├── drgpum-profiler/       # Dr. GPU profiler implementation
-│   └── [Profiling tools and configurations]
-│
-├── profiler-enhanced/         # Enhanced DRGPUM Profiler (ml-pgo-skill-enhanced)
-│   ├── drgpum-profiler/       # Enhanced profiler version
-│   └── [Improved profiling tools and configurations]
-│
-├── skills/                    # Agent Skills and Implementations
-│   ├── base-skills/           # Base skill implementations
-│   └── enhanced-skills/       # Enhanced skill implementations
-│
-├── SKILL_BASE_README.md       # Documentation for base skills
-├── SKILL_ENHANCED_README.md   # Documentation for enhanced skills
-├── IMPROVEMENTS.md            # Improvements and enhancements log
-├── .gitignore                 # Git ignore rules
-└── README.md                  # This file
-```
+DrGPUM answers one question well: **which bytes are resident on the device
+without earning their place there?** Everything here is built on that.
 
-## Components Overview
+It records allocation, transfer, access, and free events against memory
+objects, plus a peak-vs-optimal memory summary. It records **no kernel timing,
+no SM occupancy, and no memory bandwidth** — those come from Nsight Compute,
+not from this tool. Any analysis quoting those numbers from a DrGPUM run is
+fabricated. See [MIGRATION.md](MIGRATION.md) for why that warning is stated so
+bluntly.
 
-### 1. Claude AI Agent (agent/)
-The core Claude AI agent implementation that orchestrates the PGO profiling and optimization workflow. This is a fully functional agent capable of:
-- Interfacing with ML workloads
-- Coordinating profiling operations
-- Interpreting profiling results
-- Providing optimization recommendations
+## Quick start
 
-**Key Files:**
-- `ml_pgo_agent.py` - Main agent code
-- `pgo_results.json` - Sample output and results format
+Analysis runs anywhere — no GPU required. A real captured profile ships in the
+repo:
 
-**Get Started:**
-See `agent/QUICKSTART.md` and `agent/README.md`
-
-### 2. Profilers
-Two profiler implementations are included for different use cases:
-
-#### Base Profiler (profiler-base/)
-The original Dr. GPU profiler implementation with core functionality for performance profiling.
-
-#### Enhanced Profiler (profiler-enhanced/)
-An improved version with enhanced capabilities and optimizations for more detailed analysis.
-
-Both profilers include:
-- HPCToolkit integration
-- Torch monitoring capabilities
-- RedShow profiling tools
-- Support for GPU and CPU profiling
-
-### 3. Agent Skills (skills/)
-Modular skill implementations that extend the agent's capabilities:
-
-- **Base Skills** - Core functionality implementations
-- **Enhanced Skills** - Advanced and improved skill implementations
-
-See `SKILL_BASE_README.md` and `SKILL_ENHANCED_README.md` for detailed documentation.
-
-## Quick Start
-
-### Prerequisites
-- Python 3.8 or higher
-- CUDA toolkit (for GPU profiling)
-- Required system libraries (see specific component READMEs)
-
-### Installation
-
-1. Clone the repository
 ```bash
-git clone https://github.com/yourusername/ml-pgo-research.git
-cd ml-pgo-research
+python main.py analyze tests/fixtures/real_vectoradd --min-bytes 1
 ```
 
-2. Install agent dependencies
+Full pipeline on a machine with a GPU and DrGPUM installed:
+
 ```bash
-cd agent
-pip install -r requirements.txt
+python main.py profile -- python3 train.py
+python main.py analyze runs/baseline/gvprof-measurements/memory_liveness
+python main.py agent   runs/baseline/gvprof-measurements/memory_liveness --source train.py
 ```
 
-3. For profiler setup, see respective profiler documentation:
-   - `profiler-base/README.md` (if exists)
-   - `profiler-enhanced/README.md` (if exists)
+Then apply one fix, re-profile, and compare:
 
-### Running the Agent
-
-See `agent/QUICKSTART.md` for detailed instructions.
-
-## Documentation
-
-- **Agent Documentation:** See `agent/README.md` and `agent/SKILL.md`
-- **Skills Documentation:** See `SKILL_BASE_README.md` and `SKILL_ENHANCED_README.md`
-- **Improvements Log:** See `IMPROVEMENTS.md` for enhancements and changes
-- **Build Information:** See `agent/REBUILD_SUMMARY.md`
-
-## Key Features
-
-- ✅ Claude AI-powered optimization agent
-- ✅ Comprehensive GPU/CPU profiling capabilities
-- ✅ Multiple profiler implementations for comparison
-- ✅ Modular skill-based architecture
-- ✅ Integration with HPCToolkit and RedShow
-- ✅ JSON-based results export
-- ✅ Detailed analysis and recommendations
-
-## Research Applications
-
-This project is designed for:
-- Machine learning performance optimization research
-- GPU utilization analysis
-- Profile-Guided Optimization (PGO) studies
-- AI-assisted performance tuning
-- Comparative profiling studies
-
-## Contributing
-
-For research contributions, please:
-1. Create a feature branch
-2. Document changes in `IMPROVEMENTS.md` if significant
-3. Ensure backward compatibility
-4. Include examples if adding new features
-
-## License
-
-[Specify your license here]
-
-## Citation
-
-If you use this research in publications, please cite:
-```
-[Your citation format here]
+```bash
+python main.py compare runs/baseline/.../memory_liveness runs/optimized/.../memory_liveness
+python main.py ledger
 ```
 
-## Contact & Support
+`agent` calls the Claude API and needs `ANTHROPIC_API_KEY` set. Everything else
+is offline.
 
-For questions or issues, please:
-- Check existing documentation in the component READMEs
-- Review examples in the `agent/examples/` directory
-- Consult `IMPROVEMENTS.md` for recent changes
+## How it fits together
 
-## Project Status
+```
+gvprof -e memory_liveness        →  8 plain-text files (op trace, sizes, kernels, peaks)
+        ↓
+agent/drgpum/parser.py           →  Profile: objects × ALLOC/COPYT/ACCESS/FREE ops
+        ↓
+agent/drgpum/detectors.py        →  findings, ranked by idle byte-kernels
+        ↓
+agent/ml_pgo_agent.py            →  Claude diagnoses, locates in source, proposes a fix
+        ↓
+re-profile → compare peaks       →  accept or revert; append to the ledger
+```
 
-- Agent Implementation: ✅ Production Ready
-- Profilers: ✅ Functional
-- Skills System: ✅ Operational
-- Full Integration: ✅ Complete
+**Detection is deterministic and local.** Every number in a report is computed
+from the profiler's own bytes. Claude interprets findings and reasons about
+what to change in the source; it is never the source of a metric. That
+separation is the design's main constraint, and it is deliberate.
 
-## Related Documentation
+### What gets detected
 
-- Base Skills: `SKILL_BASE_README.md`
-- Enhanced Skills: `SKILL_ENHANCED_README.md`
-- Build Details: `agent/REBUILD_SUMMARY.md`
-- Recent Improvements: `IMPROVEMENTS.md`
-- Quick Start: `agent/QUICKSTART.md`
+| Kind | Condition | Typical fix |
+|---|---|---|
+| `NEVER_USED` | ALLOC, but no ACCESS/SET/COPY ever | delete the allocation |
+| `LATE_FIRST_USE` | long gap ALLOC → first use | sink the allocation to first use |
+| `DELAYED_FREE` | long gap last use → FREE | free at last use; narrow the scope |
+| `NEVER_FREED` | ALLOC with no FREE | see the PyTorch caveat below |
+| `REDUNDANT_H2D_COPY` | COPYT overwritten before any read | hoist or drop the transfer |
+| `PEAK_MEMORY_GAP` | current peak vs optimal peak | the budget the others draw down |
 
----
+### Measuring harm
 
-**Last Updated:** July 2026
+DrGPUM emits no timestamps, so `op_id` orders events but its magnitude means
+nothing. Kernel launches are the only countable unit of progress, so idle spans
+are measured in **kernel launches** and harm in **idle byte-kernels** — bytes
+resident × kernel launches during which those bytes went untouched. It is the
+discrete analogue of the memory×time integral behind DrGPUM's own
+`optimal_memory_peak`. `severity` normalises it against the run's total
+byte-kernel budget, so it ranks findings *within* a run and is not comparable
+across runs.
 
-For the most up-to-date information, please refer to individual component README files.
+## Layout
+
+```
+main.py                     single entry point
+agent/
+  SKILL.md                  the agent skill: workflow, termination clauses, memory design
+  drgpum/                   parser, detectors, reporting  ← all analysis lives here
+  ledger.py                 append-only record of what was tried
+  ml_pgo_agent.py           Claude-assisted analyze → suggest → validate
+  helpers/benchmark_runner.py   runs a workload under gvprof
+skills/enhanced-skills/     the three-stage skill split (analyzer / suggester / validator)
+profiler-enhanced/          vendored DrGPUM source
+tests/                      30 tests; 6 against a real captured profile
+MIGRATION.md                what was wrong before, and how it was fixed
+```
+
+## Building the profiler
+
+Upstream's `./bin/install` does not complete on a modern toolchain. On Ubuntu
+22.04 / CUDA 12.4 / GCC 12, these are the failures encountered and their fixes:
+
+| Failure | Cause | Fix |
+|---|---|---|
+| `comparison object must be invocable as const` | GCC 11+ requires const-invocable comparators | add `const` to `StringCompare::operator()` and `FLPCompare::operator()` |
+| `gotcha/gotcha.h: No such file` | gotcha 1.0.4 needs `_dl_sym`, removed in glibc 2.35 | `spack install gotcha@master` |
+| `multiple definition of gpu_inst_stall_all_t` | missing `typedef` in `gpu-metrics.h` defines a *variable* in a header; GCC 10+ defaults to `-fno-common` | add the `typedef` |
+| `configure: Permission denied` | exec bits lost via zip/Windows | `chmod +x configure` |
+
+Build with `CC=gcc-12 CXX=g++-12` to match the spack-built dependencies, and
+confirm `hpcrun` exists afterwards — `gvprof` is a shell script that calls it,
+so a missing `hpcrun` produces a run that appears to succeed and silently
+generates nothing.
+
+## DrGPUM quirks worth knowing
+
+Found while validating the parser against real output; all are handled in code.
+
+- **`memory_liveness.csv` is not a CSV.** It contains `op_id: 214, ALLOC 1000`
+  text lines. Parsing it as columnar data is the origin of the fabricated
+  schema described in MIGRATION.md.
+- **`current_memory_peak` can underflow.** `output_ctx_node()` prints
+  `_current_memory_peak - 512` as unsigned 64-bit, so a run whose true peak is
+  below 512 B wraps to ~1.8×10¹⁹. The vectorAdd sample reports
+  `18446744073709551116` for a real peak of 12 B.
+- **`optimal_memory_peak: 0` means "not computed"**, not "zero needed". Treating
+  it as a value produces a bogus "100% of peak is recoverable" headline.
+- **`op_id` starts at 2⁶³ + n.** Anything storing these as signed 64-bit breaks.
+- **PyTorch's caching allocator holds device blocks until process exit by
+  design**, so most `NEVER_FREED` findings in a torch run are the allocator
+  working correctly, not leaks. An agent that does not know this produces
+  confident false positives on every PyTorch program.
+
+## Tests
+
+```bash
+python -m pytest tests/ -q
+```
+
+30 tests, no GPU needed. Six run against `tests/fixtures/real_vectoradd`, a
+real capture from an RTX 3090 — those are what prove the formats were derived
+correctly rather than plausibly. The `synthetic_run` fixture is
+format-accurate but its numbers are invented; it exists so the pipeline is
+testable off-GPU and is **not evidence of anything**.
+
+## Reference
+
+Mao Lin, Keren Zhou, and Pengfei Su. *DrGPUM: Guiding Memory Optimization for
+GPU-accelerated Applications.* ASPLOS '23.
+https://doi.org/10.1145/3582016.3582044

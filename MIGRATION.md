@@ -114,20 +114,31 @@ byte-kernel budget so findings are comparable within a run.
   supplies metrics
 - `skills/enhanced-skills/{drg-profile-analyzer,optimization-suggester,benchmark-validator}/SKILL.md`
 
-## Still carrying the fabricated schema
+## Removed rather than ported
 
-These are **not yet migrated** and will produce meaningless output on real data:
+Everything below consumed the fabricated schema end to end. None of it could be
+translated, because the inputs it was written against do not exist — porting
+would have meant rewriting each module from scratch anyway. All of it remains
+in git history.
 
-- `agent/ml_pgo_agent_enhanced.py` — `KernelMetrics` built on sm/bandwidth
-- `agent/memory_system.py` — pattern library keyed on sm/bandwidth thresholds
-- `agent/token_tracker.py` — compression assumes kernel-timing rows
-- `agent/example_complete_workflow.py` — hardcoded fake metrics
-- `agent/{README,QUICKSTART,INTEGRATION_GUIDE,REBUILT_ARCHITECTURE}.md`
+| Removed | Why |
+|---|---|
+| `agent/ml_pgo_agent_enhanced.py` | `KernelMetrics` built entirely on sm/bandwidth |
+| `agent/memory_system.py` | pattern library keyed on sm/bandwidth thresholds |
+| `agent/token_tracker.py` | compression assumed kernel-timing rows |
+| `agent/example_complete_workflow.py` | hardcoded fake metrics |
+| `agent/research_runner.py` | batch driver over the CSV path |
+| `agent/helpers/parse_drgpum_csv.py` | the parser itself |
+| `agent/examples/*.csv`, `pgo_results.json` | synthetic data in the fake schema |
+| `agent/{README,QUICKSTART,INTEGRATION_GUIDE,REBUILT_ARCHITECTURE,REBUILD_SUMMARY*}.md`, `IMPROVEMENTS.md`, `MERGE_SUMMARY.md`, `SKILL_ENHANCED_README.md`, `UNIFIED_USAGE.md` | ~4,000 lines documenting the pipeline that never existed |
 
-`memory_system.py` is the one that needs a design decision rather than a port:
-its entire pattern library is keyed on SM-utilization and bandwidth thresholds,
-so there is nothing to translate — the equivalent for memory PGO would be a
-library keyed on finding kind and allocation shape.
+`memory_system.py` deserves a note. Its purpose — the agent-memory design on the
+project's slides (ledger / view / policy) — is real and assigned. Only its
+*implementation* was unusable, being keyed on SM-utilization and bandwidth
+buckets. That concept is now implemented properly in **`agent/ledger.py`**: an
+append-only record keyed on finding kind, object id, and measured peak delta,
+with the termination clauses from `agent/SKILL.md` enforced in
+`Ledger.should_stop()`.
 
 ## Fixtures are synthetic until a real capture exists
 
