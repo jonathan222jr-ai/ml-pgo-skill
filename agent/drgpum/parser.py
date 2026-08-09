@@ -123,6 +123,39 @@ class MemoryObject:
 
 
 @dataclass
+class PythonFrame:
+    """One Python stack frame from `torch_python_states.txt`.
+
+    Only produced when the profiler is built with torch-monitor and run with
+    `-ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1`.
+    """
+
+    file: str
+    function: str
+    first_line: int
+    call_line: int
+
+    @property
+    def is_application(self) -> bool:
+        """True for the user's own code, false for torch/library internals.
+
+        Frames are dominated by torch internals (`nn/modules/module.py`,
+        `optim/adam.py`); the useful one is the outermost frame that belongs to
+        the application being profiled.
+        """
+        f = self.file.replace("\\", "/")
+        return not (
+            "/site-packages/" in f
+            or "/dist-packages/" in f
+            or "/lib/python" in f
+            or f.startswith("<")
+        )
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.call_line} in {self.function}()"
+
+
+@dataclass
 class Profile:
     """A parsed DrGPUM memory_liveness run."""
 
@@ -141,6 +174,71 @@ class Profile:
     contexts: Dict[int, List[str]] = field(default_factory=dict)
     #: op_id -> context id, from memory_liveness.csv
     op_contexts: Dict[int, int] = field(default_factory=dict)
+
+    # -- torch-monitor sub-allocations (PyTorch tensors) --------------------
+    # Present only when built with torch-monitor and run with
+    # `-ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1`. Without these, the objects above
+    # are PyTorch caching-allocator *segments*, not tensors -- see
+    # references/pytorch-allocator-segments.md.
+
+    #: sub-allocation id -> object. These are the actual tensors.
+    submemory: Dict[int, MemoryObject] = field(default_factory=dict)
+    #: op_id -> Python stack, outermost last, from torch_python_states.txt
+    python_states: Dict[int, List[PythonFrame]] = field(default_factory=dict)
+    current_submemory_peak: Optional[int] = None
+    optimal_submemory_peak: Optional[int] = None
+    submemory_peak_kernel: Optional[int] = None
+
+    @property
+    def access_tracking_available(self) -> bool:
+        """Whether any ACCESS operation was recorded.
+
+        DrGPUM records ACCESS only when run with
+        `-ck HPCRUN_SANITIZER_LIVENESS_ONGPU=1`. Without it the trace has no
+        ACCESS at all, so "never accessed" is indistinguishable from "access
+        not measured" -- and every object looks unused. Detectors that depend
+        on usage must check this before reporting anything.
+
+        Sub-allocations never carry ACCESS even with the knob set: it is
+        attributed to the parent segment, not the tensor.
+        """
+        return any(
+            op.op == "ACCESS" for obj in self.objects.values() for op in obj.ops
+        )
+
+    @property
+    def has_submemory(self) -> bool:
+        """Whether tensor-level data is available for this run."""
+        return bool(self.submemory)
+
+    def python_site(self, op_id: int) -> Optional[PythonFrame]:
+        """The application source line responsible for an allocation.
+
+        Returns the outermost frame belonging to the user's own code, skipping
+        torch internals. This is what turns an object id into a line number.
+        """
+        frames = self.python_states.get(op_id) or []
+        app = [f for f in frames if f.is_application]
+        return app[-1] if app else (frames[-1] if frames else None)
+
+    def submemory_view(self) -> "Profile":
+        """A Profile whose `objects` are the sub-allocations.
+
+        Detectors read `objects`, `kernel_ops`, and the peak fields, so this
+        lets the same six detectors run at tensor granularity without
+        duplicating them.
+        """
+        return Profile(
+            objects=self.submemory,
+            kernel_ops=self.kernel_ops,
+            current_memory_peak=self.current_submemory_peak,
+            optimal_memory_peak=self.optimal_submemory_peak,
+            memory_peak_kernel=self.submemory_peak_kernel,
+            source_dir=self.source_dir,
+            contexts=self.contexts,
+            op_contexts=self.op_contexts,
+            python_states=self.python_states,
+        )
 
     # -- headline numbers ---------------------------------------------------
 
@@ -227,6 +325,9 @@ _GROWTH_RE = re.compile(r"^(\d+)\((\w+)\):\s*(\d+)\s*B\s*$")
 _TRACE_RE = re.compile(r"^op_id:\s*(\d+),\s*([A-Z]+)\s*(-?\d+)\s*$")
 # `95  Malloc  1 count(s)` in memory_liveness.csv.context
 _CTX_HEADER_RE = re.compile(r"^(\d+)\s+(\w+)\s+\d+\s+count\(s\)\s*$")
+# torch_python_states.txt: "ALLOC: 9223372036854775811" and "(0)File: /path"
+_PY_RECORD_RE = re.compile(r"^(ALLOC|ACCESS|FREE|SUBALLOC|SUBFREE):\s*(\d+)\s*$")
+_PY_FILE_RE = re.compile(r"^\((\d+)\)File:\s*(.+)$")
 
 
 def _read(path: Path) -> Optional[List[str]]:
@@ -359,6 +460,121 @@ def parse_context_file(lines: List[str], profile: Profile) -> None:
     flush()
 
 
+def parse_submemory_liveness(lines: List[str], profile: Profile) -> None:
+    """`submemory_liveness.txt` -- same shape as memory_liveness.txt.
+
+    Sub-allocations use op enums 6 (SUBALLOC) and 7 (SUBFREE) where top-level
+    objects use 0 (ALLOC) and 5 (FREE).
+    """
+    for line in lines:
+        m = _LIVENESS_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        sub_id = int(m.group(1))
+        obj = profile.submemory.setdefault(sub_id, MemoryObject(object_id=sub_id))
+        for op_id_s, op_enum_s in _OP_PAIR_RE.findall(m.group(2)):
+            op_enum = int(op_enum_s)
+            obj.ops.append(
+                MemoryOp(op_id=int(op_id_s), op=OP_NAMES.get(op_enum, f"UNKNOWN_{op_enum}"))
+            )
+        obj.ops.sort(key=lambda o: o.op_id)
+
+
+def parse_submemory_size_list(lines: List[str], profile: Profile) -> None:
+    """`submemory_size_list.txt` -- `op_id=<sub_id>, size=<bytes>`."""
+    for line in lines:
+        m = _SIZE_RE.match(line.strip())
+        if not m:
+            continue
+        sub_id, size = int(m.group(1)), int(m.group(2))
+        obj = profile.submemory.setdefault(sub_id, MemoryObject(object_id=sub_id))
+        obj.size_bytes = size
+
+
+def parse_submemory_info(lines: List[str], profile: Profile) -> None:
+    """`submemory_info.txt` / `submemory_growth_sequence.txt` peak header.
+
+    Same three keys as the top-level header but prefixed:
+    `submemory_peak_kernel`, `optimal_submemory_peak`, `current_submemory_peak`.
+    """
+    for line in lines[:6]:
+        m = _PEAK_RE.match(line.strip())
+        if not m:
+            continue
+        key, value = m.group(1), int(m.group(2))
+        if key == "submemory_peak_kernel":
+            profile.submemory_peak_kernel = value
+        elif key == "optimal_submemory_peak":
+            profile.optimal_submemory_peak = value
+        elif key == "current_submemory_peak":
+            if value >= (1 << 63):          # same u64 underflow as the top level
+                value = value - _U64 + 512
+            profile.current_submemory_peak = value
+
+
+def parse_torch_python_states(lines: List[str], profile: Profile) -> None:
+    """`torch_python_states.txt` -- Python stack per allocation.
+
+        ------------------------------
+        ALLOC: 9223372036854775811
+        (0)File: /path/to/torch/nn/modules/module.py
+        <TAB>Function: convert
+        <TAB>First line: 1320
+        <TAB>Call at line: 1329
+        (1)File: /path/to/train.py
+        ...
+
+    Records appear for ALLOC, ACCESS, and FREE; we key on op_id regardless of
+    which, since the allocation site is what matters. Frames are listed
+    innermost first, so the application frame is usually last.
+    """
+    op_id: Optional[int] = None
+    frames: List[PythonFrame] = []
+    cur: Dict[str, str] = {}
+
+    def flush_frame():
+        if cur.get("file"):
+            try:
+                frames.append(
+                    PythonFrame(
+                        file=cur["file"],
+                        function=cur.get("function", "?"),
+                        first_line=int(cur.get("first_line", 0)),
+                        call_line=int(cur.get("call_line", 0)),
+                    )
+                )
+            except ValueError:
+                pass
+        cur.clear()
+
+    def flush_record():
+        flush_frame()
+        if op_id is not None and frames:
+            profile.python_states.setdefault(op_id, list(frames))
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or set(line) == {"-"}:
+            continue
+        m = _PY_RECORD_RE.match(line)
+        if m:
+            flush_record()
+            op_id, frames[:] = int(m.group(2)), []
+            continue
+        m = _PY_FILE_RE.match(line)
+        if m:
+            flush_frame()
+            cur["file"] = m.group(2).strip()
+            continue
+        if line.startswith("Function:"):
+            cur["function"] = line.split(":", 1)[1].strip()
+        elif line.startswith("First line:"):
+            cur["first_line"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Call at line:"):
+            cur["call_line"] = line.split(":", 1)[1].strip()
+    flush_record()
+
+
 # ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
@@ -393,6 +609,12 @@ def parse_profile(output_dir) -> Profile:
         ("memory_growth_sequence.txt", parse_growth_sequence),
         ("memory_liveness.csv", parse_op_trace),
         ("memory_liveness.csv.context", parse_context_file),
+        # torch-monitor outputs; absent unless built with it and enabled
+        ("submemory_liveness.txt", parse_submemory_liveness),
+        ("submemory_size_list.txt", parse_submemory_size_list),
+        ("submemory_info.txt", parse_submemory_info),
+        ("submemory_growth_sequence.txt", parse_submemory_info),
+        ("torch_python_states.txt", parse_torch_python_states),
     ):
         lines = _read(path / name)
         if lines is not None:

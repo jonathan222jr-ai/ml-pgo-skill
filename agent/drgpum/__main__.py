@@ -29,6 +29,12 @@ def main(argv=None) -> int:
     p.add_argument("--json", metavar="PATH", help="also write findings as JSON")
     p.add_argument("--top", type=int, default=10, help="findings to print (default 10)")
     p.add_argument(
+        "--tensors",
+        action="store_true",
+        help="analyse PyTorch sub-allocations (tensors) instead of allocator "
+             "segments; requires a torch-monitor build",
+    )
+    p.add_argument(
         "--min-bytes",
         type=int,
         default=DEFAULT_MIN_BYTES,
@@ -47,6 +53,17 @@ def main(argv=None) -> int:
     except DrGPUMParseError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+
+    if args.tensors:
+        if not profile.has_submemory:
+            print(
+                "error: no sub-allocation data in this profile. Rebuild the "
+                "profiler with torch-monitor and run gvprof with "
+                "-ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1",
+                file=sys.stderr,
+            )
+            return 2
+        profile = profile.submemory_view()
 
     findings = analyze(
         profile,

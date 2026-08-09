@@ -59,6 +59,25 @@ def format_report(profile: Profile, findings: List[Finding], top: int = 10) -> s
     if profile.memory_peak_kernel is not None:
         add(f"  Peak reached at   : kernel {profile.memory_peak_kernel}")
 
+    if not profile.access_tracking_available:
+        add("")
+        add("  ! No ACCESS operations recorded. Usage-based findings")
+        add("    (NEVER_USED) are suppressed: without them every object")
+        add("    looks unused. Re-profile with")
+        add("    -ck HPCRUN_SANITIZER_LIVENESS_ONGPU=1")
+
+    if profile.has_submemory:
+        add(f"  Sub-allocations   : {len(profile.submemory)} (PyTorch tensors)")
+        if profile.current_submemory_peak:
+            add(f"  Tensor peak       : {human_bytes(profile.current_submemory_peak)}")
+        add(f"  Python-attributed : {len(profile.python_states)} allocations")
+    else:
+        add("")
+        add("  ! No sub-allocation data. For a PyTorch workload the objects")
+        add("    above are caching-allocator segments, not tensors -- build")
+        add("    torch-monitor and profile with")
+        add("    -ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1")
+
     if profile.peak_underflowed:
         add("")
         add("  ! This run's peak underflowed DrGPUM's own u64 arithmetic")
@@ -92,6 +111,14 @@ def format_report(profile: Profile, findings: List[Finding], top: int = 10) -> s
         add(f"   size {human_bytes(f.size_bytes)} | idle {f.idle_kernels} kernels "
             f"| severity {f.severity:.1%}")
         add("")
+        site = (
+            profile.python_site(profile.objects[f.object_id].alloc_op)
+            if f.object_id in profile.objects
+            and profile.objects[f.object_id].alloc_op is not None
+            else None
+        )
+        if site is not None:
+            add(f"   SITE : {site}")
         add(f"   WHAT : {_wrap(f.evidence)}")
         add(f"   HARM : {_wrap(f.harm)}")
         add(f"   FIX  : {_wrap(f.fix)}")

@@ -97,3 +97,76 @@ cd bisect && ./run_bisect.sh
 python3 summarize.py     # the stage table
 python3 sizes.py         # the size breakdown
 ```
+
+
+---
+
+# Resolution: torch-monitor built, and a second knob that matters more
+
+`torch-monitor` was subsequently built against torch 2.6.0 / Python 3.10 (not
+the spack Python 3.8 the install script assumes) and it compiled clean —
+`c10::MemoryReportingInfoBase` is unchanged in torch 2.6, and torch-monitor
+already carries `#if TORCH_VERSION_MAJOR >= 2` handling.
+
+Profiling then requires **two** control knobs, both off by default:
+
+```bash
+gvprof -v -ck HPCRUN_SANITIZER_LIVENESS_ONGPU=1           -ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1           -e memory_liveness python3 train.py
+```
+
+## What each knob changes
+
+`TORCH_ANALYSIS=1` adds seven files — `submemory_liveness.txt`,
+`submemory_size_list.txt`, `submemory_info.txt`,
+`submemory_growth_sequence.txt`, `torch_python_states.txt`,
+`merged_torch_python_states.txt`, `torch_libunwind_backtrace.txt` — exposing
+**180 tensors** inside the 11 allocator segments, each with a Python stack.
+
+`LIVENESS_ONGPU=1` turns out to matter more. Without it **no `ACCESS`
+operation is recorded anywhere in the trace**, which has two consequences:
+
+| | ONGPU off | ONGPU on |
+|---|---|---|
+| ACCESS ops recorded | **0** | 319 |
+| `optimal_memory_peak` | **0 — "not computed"** | **44.0 MB** |
+| Recoverable vs 62.3 MB peak | unknown | **18.3 MB (29.3%)** |
+| `memory_peak_kernel` | 0 | a real kernel |
+| `NEVER_USED` findings | 6 (all suspect) | 4 |
+
+With no ACCESS data every object is trivially "never accessed", so
+`NEVER_USED` fires on everything — 86 findings on the tensor view. And DrGPUM's
+headline metric, `optimal_memory_peak`, is simply absent.
+
+**Every profile taken earlier in this project was missing both.** The
+detectors now refuse to report `NEVER_USED` when
+`Profile.access_tracking_available` is false, and `benchmark_runner` passes both
+knobs on every run.
+
+## Remaining limitation
+
+`ACCESS` is attributed to the parent **segment**, never to the sub-allocation —
+even with both knobs, `submemory_liveness.txt` contains only `SUBALLOC`,
+`SUBFREE`, and `COPYT`. So at tensor granularity:
+
+- **usable**: allocation site (Python file and line), size, lifetime
+  (SUBALLOC → SUBFREE), and therefore `DELAYED_FREE` / `LATE_FIRST_USE`
+- **not usable**: `NEVER_USED`, which needs ACCESS
+
+`Profile.submemory_view()` runs the detectors at tensor granularity and the
+access guard suppresses the usage-based ones automatically.
+
+## What tensor-level attribution gives you
+
+Allocations by application source line, from `torch_python_states.txt`:
+
+| Line | Code | Allocations |
+|---|---|---|
+| 32 | `optimizer.zero_grad(); loss.backward(); optimizer.step()` | 158 |
+| 31 | `loss = criterion(model(x), y)` | 135 |
+| 23 | `return self.fc3(self.relu2(...))` — forward | 101 |
+| 30 | `y = torch.randint(...)` | 14 |
+| 29 | `x = torch.randn(...)` | 14 |
+| 25 | `model = SimpleNet().to(device)` | 6 |
+
+Line 25 is where the bisection independently located the 20 MB segment, so the
+two methods agree.

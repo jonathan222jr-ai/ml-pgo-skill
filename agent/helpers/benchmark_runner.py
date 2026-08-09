@@ -36,6 +36,24 @@ class ProfilerNotFound(RuntimeError):
 #: `value_pattern`, and `data_flow`, none of which report memory liveness.
 DEFAULT_ANALYSIS = "memory_liveness"
 
+#: Control knobs passed to every run. Both are off by default in DrGPUM and
+#: both are required for a usable profile:
+#:
+#:   LIVENESS_ONGPU   without it NO ACCESS operations are recorded at all, so
+#:                    every object looks unused and `optimal_memory_peak` is
+#:                    reported as 0 -- i.e. the tool's headline metric is
+#:                    simply absent.
+#:   TORCH_ANALYSIS   without it PyTorch tensors are invisible; the objects
+#:                    reported are caching-allocator segments.
+#:
+#: Measured on this project: enabling LIVENESS_ONGPU took optimal_memory_peak
+#: from "not computed" to 44.0 MB against a 62.3 MB peak, and removed two
+#: false NEVER_USED findings.
+DEFAULT_CONTROL_KNOBS = (
+    "HPCRUN_SANITIZER_LIVENESS_ONGPU=1",
+    "HPCRUN_SANITIZER_TORCH_ANALYSIS=1",
+)
+
 
 def check_toolchain() -> None:
     """Fail early and clearly if the profiler is not usable."""
@@ -57,6 +75,7 @@ def profile(
     analysis: str = DEFAULT_ANALYSIS,
     timeout: Optional[float] = None,
     env: Optional[dict] = None,
+    control_knobs: Sequence[str] = DEFAULT_CONTROL_KNOBS,
 ) -> Path:
     """Profile `command`, returning the directory holding the analysis output.
 
@@ -84,7 +103,8 @@ def profile(
     for stale in ("gvprof-measurements", "gvprof-database"):
         shutil.rmtree(run_dir / stale, ignore_errors=True)
 
-    argv = ["gvprof", "-v", "-e", analysis, *command]
+    knobs = [x for k in control_knobs for x in ("-ck", k)]
+    argv = ["gvprof", "-v", *knobs, "-e", analysis, *command]
     log = run_dir / "gvprof.log"
 
     with log.open("w") as fh:

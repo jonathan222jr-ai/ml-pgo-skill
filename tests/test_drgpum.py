@@ -254,3 +254,96 @@ def test_real_call_stack_attribution(real):
     assert stack, "no call stack -- memory_liveness.csv.context not joined"
     assert any("cudaMalloc" in f for f in stack)
     assert any("main" in f for f in stack)
+
+
+# ---------------------------------------------------------------------------
+# Fully-instrumented PyTorch capture (torch-monitor + on-GPU liveness).
+#
+#   gvprof -v -ck HPCRUN_SANITIZER_LIVENESS_ONGPU=1 \
+#             -ck HPCRUN_SANITIZER_TORCH_ANALYSIS=1 \
+#             -e memory_liveness python3 train_small.py
+#
+# Both knobs are off by default in DrGPUM and both are required. Captured on an
+# RTX 3090, torch 2.6.0+cu124.
+# ---------------------------------------------------------------------------
+
+FULL = Path(__file__).parent / "fixtures" / "real_pytorch_full"
+
+needs_full = pytest.mark.skipif(
+    not (FULL / "submemory_liveness.txt").is_file(), reason="full fixture not present"
+)
+
+
+@pytest.fixture(scope="module")
+def full():
+    return parse_profile(FULL)
+
+
+@needs_full
+def test_submemory_parsed(full):
+    # 180 tensors sub-allocated inside 11 allocator segments
+    assert len(full.submemory) == 180
+    assert len(full.objects) == 11
+    assert full.has_submemory
+
+
+@needs_full
+def test_access_tracking_detected(full):
+    # LIVENESS_ONGPU=1 was set, so ACCESS ops exist at segment level
+    assert full.access_tracking_available
+
+
+@needs_full
+def test_optimal_peak_is_computed_with_ongpu_knob(full):
+    # Without LIVENESS_ONGPU this is 0 and peak_gap_bytes is None.
+    assert full.optimal_peak_available
+    assert full.optimal_memory_peak == 46137344      # 44.0 MB
+    assert full.current_memory_peak == 65275392      # 62.3 MB
+    assert full.peak_gap_bytes == 19138048           # 18.3 MB recoverable
+
+
+@needs_full
+def test_python_attribution_reaches_application_source(full):
+    # The point of torch-monitor: an object id becomes a source line.
+    sites = [
+        full.python_site(o.alloc_op)
+        for o in full.submemory.values()
+        if o.alloc_op is not None
+    ]
+    app = [s for s in sites if s is not None and s.is_application]
+    assert app, "no application frames resolved"
+    assert any("train_small.py" in s.file for s in app)
+    # every application frame carries a usable line number
+    assert all(s.call_line > 0 for s in app)
+
+
+@needs_full
+def test_python_frame_skips_torch_internals(full):
+    from agent.drgpum.parser import PythonFrame
+
+    internal = PythonFrame("/x/site-packages/torch/nn/modules/module.py", "to", 1, 2)
+    app = PythonFrame("/home/u/train.py", "<module>", 1, 25)
+    assert not internal.is_application
+    assert app.is_application
+
+
+@needs_full
+def test_submemory_view_runs_detectors_at_tensor_granularity(full):
+    view = full.submemory_view()
+    assert len(view.objects) == 180
+    assert view.current_memory_peak == full.current_submemory_peak
+    # ACCESS is attributed to the parent segment, never the tensor, so
+    # usage-based detection must stay suppressed on the tensor view.
+    assert not view.access_tracking_available
+    assert detect_never_used(view) == []
+
+
+@needs_full
+def test_never_used_suppressed_without_access_data():
+    # A profile with no ACCESS anywhere must not report every object unused.
+    p = parse_profile(FIXTURE)  # synthetic fixture has ACCESS
+    assert p.access_tracking_available
+    for obj in p.objects.values():
+        obj.ops = [o for o in obj.ops if o.op != "ACCESS"]
+    assert not p.access_tracking_available
+    assert detect_never_used(p) == []
