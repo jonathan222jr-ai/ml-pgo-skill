@@ -47,12 +47,15 @@ def format_report(profile: Profile, findings: List[Finding], top: int = 10) -> s
 
     if profile.current_memory_peak is not None:
         add(f"  Peak memory       : {human_bytes(profile.current_memory_peak)}")
-    if profile.optimal_memory_peak is not None:
+    if profile.optimal_peak_available:
         add(f"  Optimal peak      : {human_bytes(profile.optimal_memory_peak)}")
-    gap = profile.peak_gap_bytes
-    if gap is not None:
-        frac = profile.peak_waste_fraction or 0.0
-        add(f"  Recoverable       : {human_bytes(gap)}  ({frac:.1%} of peak)")
+        gap = profile.peak_gap_bytes
+        if gap is not None:
+            frac = profile.peak_waste_fraction or 0.0
+            add(f"  Recoverable       : {human_bytes(gap)}  ({frac:.1%} of peak)")
+    else:
+        add("  Optimal peak      : not computed by this run")
+        add("                      (rank by per-object severity instead)")
     if profile.memory_peak_kernel is not None:
         add(f"  Peak reached at   : kernel {profile.memory_peak_kernel}")
 

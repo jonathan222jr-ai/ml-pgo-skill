@@ -121,8 +121,9 @@ def detect_never_used(
                 severity=_severity(profile, ibk),
                 evidence=(
                     f"Object {obj.object_id} ({human_bytes(size)}) was allocated at "
-                    f"op {alloc} and freed at op {free}, with no ACCESS, SET, COPYT "
-                    f"or COPYF recorded in between."
+                    f"op {alloc} and "
+                    + (f"freed at op {free}" if free is not None else "never freed")
+                    + ", with no ACCESS, SET, COPYT or COPYF recorded in between."
                 ),
                 harm=(
                     f"{human_bytes(size)} of device memory is reserved across "
@@ -281,11 +282,16 @@ def detect_never_freed(
                     f"only after many steps."
                 ),
                 fix=(
-                    "Add an explicit free at end of life. Check for references "
-                    "accumulating in a Python list or on a module attribute across "
-                    "iterations -- appending a tensor that still carries its "
-                    "autograd graph is the usual culprit; store `.detach()` or "
-                    "`.item()` instead."
+                    "In a PyTorch process, check this against the caching "
+                    "allocator FIRST: torch holds device blocks until process "
+                    "exit by design, so most NEVER_FREED objects in a torch run "
+                    "are the allocator working correctly, not a leak. Treat it as "
+                    "actionable only if the object grows across iterations or is "
+                    "large and never reused. For a genuine leak, look for tensors "
+                    "accumulating in a Python list or on a module attribute -- "
+                    "appending a tensor that still carries its autograd graph is "
+                    "the usual culprit; store `.detach()` or `.item()` instead. "
+                    "In a raw CUDA program, add the missing cudaFree."
                 ),
                 detail={"last_use_op": last_use},
             )
@@ -370,6 +376,8 @@ def detect_peak_gap(
     """
     gap = profile.peak_gap_bytes
     if gap is None or gap <= 0 or profile.peak_underflowed:
+        return []
+    if not profile.optimal_peak_available:
         return []
     if (profile.current_memory_peak or 0) < min_bytes:
         return []

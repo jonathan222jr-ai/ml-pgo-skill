@@ -145,6 +145,18 @@ class Profile:
     # -- headline numbers ---------------------------------------------------
 
     @property
+    def optimal_peak_available(self) -> bool:
+        """Whether DrGPUM actually computed an optimal peak for this run.
+
+        It reports `optimal_memory_peak: 0` (alongside `memory_peak_kernel: 0`)
+        when the optimal-peak analysis did not run -- observed on a real PyTorch
+        capture whose current peak was 62 MB. Zero is "not computed", not "zero
+        bytes needed": treating it as a real value turns every such run into a
+        bogus "100% of peak is recoverable" headline.
+        """
+        return bool(self.optimal_memory_peak) and bool(self.current_memory_peak)
+
+    @property
     def peak_gap_bytes(self) -> Optional[int]:
         """Bytes held at peak beyond what the program actually needed.
 
@@ -152,7 +164,7 @@ class Profile:
         application would have hit had every allocation been live only while it
         was genuinely in use. The difference is recoverable memory.
         """
-        if self.current_memory_peak is None or self.optimal_memory_peak is None:
+        if not self.optimal_peak_available:
             return None
         return self.current_memory_peak - self.optimal_memory_peak
 
