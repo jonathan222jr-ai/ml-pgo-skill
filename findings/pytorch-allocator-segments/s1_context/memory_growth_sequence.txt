@@ -1,0 +1,5 @@
+memory_peak_kernel: 0
+optimal_memory_peak: 0 B
+current_memory_peak: 2096640 B
+
+9223372036854775810(alloc): 2097152 B
