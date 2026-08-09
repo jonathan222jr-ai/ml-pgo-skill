@@ -1,7 +1,7 @@
 """
 The optimization ledger: an append-only record of what was tried.
 
-This is the "Ledger" layer of the agent-memory design in agent/SKILL.md --
+This is the "Ledger" layer of the agent-memory design in skills/drgpum-memory-pgo/SKILL.md --
 facts, add-only, never modified, trackable. Every optimization iteration writes
 one row; nothing ever edits a previous one. It is the experimental record the
 project's writeup is built from, and the thing the agent consults instead of

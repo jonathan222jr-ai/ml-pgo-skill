@@ -64,3 +64,41 @@ it broke correctness" is a finding, and the writeup is built from this file.
 - Claim a speedup. DrGPUM measures bytes, not time; an end-to-end timing claim
   needs a separate timed benchmark run outside the profiler.
 - Compare runs with different workload configuration.
+
+## Rationalizations
+
+> **"Peak dropped 30%. Ship it."**
+
+Not until correctness passes. A fix that frees memory the program still needed
+shows an excellent profile and produces wrong results. Correctness is the gate,
+not a follow-up.
+
+> **"Different batch size, but it's the same code — close enough to compare."**
+
+Then the comparison measures the batch size. Peak memory is dominated by
+workload configuration; both runs must be identical in batch size, input data,
+and iteration count or the delta means nothing.
+
+> **"The fix broke correctness. I'll tweak it and try again right away."**
+
+Once is a bug in the fix. Twice on the same finding means the *finding* is wrong
+about that object's lifetime — termination clause 4. Record why and move to the
+next finding.
+
+> **"Only 1.5% improvement, but it's still an improvement."**
+
+It is below the run-to-run noise floor, so you cannot distinguish it from
+nothing. Clause 1 says stop, and stopping is a successful outcome — not a
+failure to be optimized around.
+
+> **"Three iterations with nothing accepted. Let me try harder."**
+
+Clause 3 exists precisely for that impulse. Report what was tried and what the
+remaining gap is. A clean negative result is publishable; a fourth flailing
+iteration is not.
+
+> **"The rejected attempts are noise — I'll report only what worked."**
+
+The rejected attempts are the experimental record. "We freed X at last use and
+the loss diverged" tells the next reader something real about the program, and
+stops the next iteration repeating it. The ledger is append-only for this reason.

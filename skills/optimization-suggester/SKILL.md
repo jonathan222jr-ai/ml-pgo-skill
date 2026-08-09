@@ -52,3 +52,41 @@ finding as unlocated and stop. Do not guess at a tensor.
 - Apply more than one fix before re-profiling.
 
 Next: `benchmark-validator`.
+
+## Rationalizations
+
+> **"The object is 20 MB and the model has a 20 MB tensor. That's the one."**
+
+This was wrong here. The 20 MB object was PyTorch's `kLargeBuffer` allocator
+segment; the model's parameters totalled 2.51 MiB. Size coincidence is not
+attribution — use one of the step-3 methods or report the finding unlocated.
+
+> **"I couldn't locate it, but I'll suggest a fix anyway and let the user find the line."**
+
+A fix aimed at an unidentified allocation is a guess with a confident tone. The
+user cannot evaluate it, and applying it risks changing behaviour nobody
+predicted. "Unlocated" is a legitimate, useful output.
+
+> **"This is the biggest finding, so it goes first."**
+
+Only allocations live at `memory_peak_kernel` can lower the peak. A 512 MB
+`DELAYED_FREE` that lives entirely after the high-water mark is real waste and
+will move the headline number by zero. Check liveness at the peak before ranking.
+
+> **"I'll suggest all five fixes so the user can pick."**
+
+They will apply several, re-profile once, and learn nothing about which one
+worked. Name the one to do first and why.
+
+> **"Freeing this saves 20 MB, which should speed things up too."**
+
+DrGPUM measures bytes, not time. Any wall-clock claim needs a separate timed
+benchmark outside the profiler. Do not convert memory savings into a predicted
+speedup.
+
+> **"The allocation looks unnecessary, so removing it is safe."**
+
+"No ACCESS recorded" can mean the profiler cannot see the accesses — which is
+exactly the case for PyTorch allocator segments without `torch-monitor`. Confirm
+the tool can observe what you think it is observing before calling an allocation
+dead.

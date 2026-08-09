@@ -70,7 +70,7 @@ def cmd_compare(args) -> int:
     if b and a:
         print(f"  reduction   : {human_bytes(b - a)}  ({(b - a) / b * 100:.1f}%)")
         if (b - a) / b * 100 < 2:
-            print("\n  Below the 2% noise floor -- see the termination clauses in agent/SKILL.md.")
+            print("\n  Below the 2% noise floor -- see the termination clauses in skills/drgpum-memory-pgo/SKILL.md.")
     print("\n  A peak reduction only counts if correctness was verified separately.")
     return 0
 

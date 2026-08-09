@@ -2,7 +2,7 @@
 """
 ML-PGO agent: Claude-assisted GPU memory optimization from DrGPUM profiles.
 
-Three stages, matching the project's skill definition (agent/SKILL.md):
+Three stages, matching the project's skill definition (skills/drgpum-memory-pgo/SKILL.md):
 
   1. analyze_profile()      parse a DrGPUM memory_liveness directory, rank
                             inefficiencies, and have Claude diagnose them

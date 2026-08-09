@@ -92,12 +92,19 @@ across runs.
 ```
 main.py                     single entry point
 agent/
-  SKILL.md                  the agent skill: workflow, termination clauses, memory design
   drgpum/                   parser, detectors, reporting  ← all analysis lives here
   ledger.py                 append-only record of what was tried
   ml_pgo_agent.py           Claude-assisted analyze → suggest → validate
   helpers/benchmark_runner.py   runs a workload under gvprof
-skills/enhanced-skills/     the three-stage skill split (analyzer / suggester / validator)
+skills/
+  drgpum-memory-pgo/        the master skill
+    SKILL.md                workflow, rationalizations, termination clauses, memory
+    scripts/                executable entry points
+    references/             output format, detectors, PyTorch allocator finding
+    assets/                 ledger and finding-report templates
+  drg-profile-analyzer/     stage 1: parse and rank
+  optimization-suggester/   stage 2: locate in source, propose a fix
+  benchmark-validator/      stage 3: verify and decide whether to iterate
 profiler-enhanced/          vendored DrGPUM source
 tests/                      30 tests; 6 against a real captured profile
 MIGRATION.md                what was wrong before, and how it was fixed
