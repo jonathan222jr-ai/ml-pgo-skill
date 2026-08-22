@@ -1,0 +1,45 @@
+[
+  {
+    "application": "streamcluster",
+    "type_of_inefficiency": "REDUNDANT_H2D_COPY",
+    "diff_summary": "Re-sends center_table / points / switch_membership to the device every iteration even when unchanged since the last transfer. The optimized version gates each cudaMemcpy behind a dirty flag.",
+    "correctness": "pass",
+    "correctness_basis": "output.txt byte-identical between baseline and optimized",
+    "speedup": 1.00,
+    "timing_baseline_ms": 3302.9,
+    "timing_optimized_ms": 3292.1,
+    "peak_before": 72941108,
+    "peak_after": 72941108,
+    "peak_reduction_pct": 0.0,
+    "note": "H2D copy is a small fraction of a ~3.3s run dominated by CPU-side clustering compute; wall-clock effect is noise-level even though the copy itself is skipped.",
+    "run_date": "2026-08-22"
+  },
+  {
+    "application": "backprop",
+    "type_of_inefficiency": "REDUNDANT_ZERO_WRITE (value-pattern)",
+    "diff_summary": "Writes a weight update unconditionally even when both the delta and the old weight are exactly zero. The optimized version skips the write (and the read-modify-write it implies) in that case.",
+    "correctness": "pass",
+    "correctness_basis": "stdout match only (structural log lines); trained weights themselves were not diffed -- no save-file path was passed on the command line",
+    "speedup": 1.46,
+    "timing_baseline_ms": 259.3,
+    "timing_optimized_ms": 177.6,
+    "peak_before": 9436948,
+    "peak_after": 9436948,
+    "peak_reduction_pct": 0.0,
+    "note": "Compute-side fix; peak memory unchanged as expected.",
+    "run_date": "2026-08-22"
+  },
+  {
+    "application": "pathfinder",
+    "type_of_inefficiency": "OVERSIZED_ALLOCATION (int where uint8_t suffices)",
+    "diff_summary": "data/wall/result are 4-byte int, though every seed value stored in them is small and non-negative. The optimized version uses uint8_t, cutting the allocation and every cudaMemcpy for these arrays to 1/4 size.",
+    "correctness": "fail",
+    "correctness_basis": "result.txt diff: 64 of 10,200,009 tokens differ, all in the final result array (indices >= 10,100,009). Deltas (e.g. base=82/opt=94, base=74/opt=97) are consistent with uint8_t (mod 256) wraparound during the 20-step dynamic-programming cost accumulation -- a real overflow bug in the type-narrowing optimization, not a benign difference.",
+    "speedup": null,
+    "peak_before_if_it_had_been_correct": 40399488,
+    "peak_after_if_it_had_been_correct": 10099488,
+    "peak_reduction_pct_if_it_had_been_correct": 75.0,
+    "note": "No speedup or peak-memory reduction is claimed: an optimization that changes the answer is not an optimization. The byte-count fields above are the real measured allocation sizes (DrGPUM measures cudaMalloc/cudaMemcpy sizes regardless of output correctness) but are explicitly NOT reported as a validated result.",
+    "run_date": "2026-08-22"
+  }
+]
