@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -157,9 +159,35 @@ def sh(cmd: List[str], cwd: Path, timeout: Optional[float] = None) -> subprocess
     )
 
 
+def cuda_lib_dirs() -> List[str]:
+    """Best-effort CUDA library directories, derived from nvcc's own location
+    rather than a hardcoded version -- this machine has multiple CUDA
+    installs side by side, and `nvcc` on PATH is whichever one is active.
+    Needed because some of these Makefiles link their final binary with
+    plain gcc/g++, not nvcc, and gcc does not know CUDA's install layout
+    the way nvcc does -- gcc's default search path doesn't reach it, so
+    `-lcudart` fails to link even though nvcc itself works fine.
+    """
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        return []
+    cuda_root = Path(nvcc).resolve().parent.parent
+    candidates = [
+        cuda_root / "targets" / "x86_64-linux" / "lib",
+        cuda_root / "targets" / "x86_64-linux" / "lib" / "stubs",
+        cuda_root / "lib64",
+    ]
+    return [str(p) for p in candidates if p.is_dir()]
+
+
 def build(dir_: Path) -> Optional[str]:
     """Return an error string, or None on success."""
-    r = sh(["make"], cwd=dir_, timeout=300)
+    env = os.environ.copy()
+    lib_dirs = cuda_lib_dirs()
+    if lib_dirs:
+        existing = env.get("LIBRARY_PATH", "")
+        env["LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing] if existing else []))
+    r = subprocess.run(["make"], cwd=dir_, capture_output=True, text=True, timeout=300, env=env)
     if r.returncode != 0:
         return f"make failed (exit {r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
     return None
