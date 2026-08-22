@@ -57,6 +57,13 @@ class Benchmark:
     #                            hand from reading the source diff, not
     #                            inferred, since this is a claim about intent
     diff_summary: str
+    output_file: Optional[str] = None  # deterministic result file, relative
+    #   to the run dir, to diff for correctness instead of stdout. Several of
+    #   these programs print wall-clock timing to stdout (which legitimately
+    #   differs run to run even for two runs of the *same* binary) but write
+    #   their actual computed result to a file -- diffing stdout there is not
+    #   a correctness check, it is a coin flip. Set this whenever the source
+    #   confirms such a file exists (grep for `fopen`/`FILE *fp`).
 
 
 BENCHMARKS = [
@@ -72,6 +79,9 @@ BENCHMARKS = [
             "every iteration even when unchanged since the last transfer. The "
             "optimized version gates each cudaMemcpy behind a dirty flag."
         ),
+        output_file="output.txt",  # the 8th run arg; stdout also prints
+        #   wall-clock timing (e.g. "time = 3.42s") that differs run to run
+        #   regardless of correctness -- diff output.txt, never stdout, here.
     ),
     Benchmark(
         name="backprop",
@@ -85,6 +95,13 @@ BENCHMARKS = [
             "and the old weight are exactly zero. The optimized version skips "
             "the write (and the read-modify-write it implies) in that case."
         ),
+        # No output file: this program only ever prints log lines (input
+        # size, "Training done", ...), never the trained weights themselves,
+        # unless a save path is passed on the command line (it isn't here).
+        # A stdout match is a real signal -- both runs completed the same
+        # steps without error -- but it does NOT verify the computed weights
+        # are numerically identical. Weaker evidence than the other two rows;
+        # said so wherever this result is reported.
     ),
     Benchmark(
         name="pathfinder",
@@ -99,6 +116,10 @@ BENCHMARKS = [
             "uint8_t, cutting the allocation and every cudaMemcpy for these "
             "arrays to 1/4 size."
         ),
+        output_file="result.txt",  # written by the BENCH_PRINT block via
+        #   `FILE *fp = fopen("result.txt", "w")`; nothing is ever printed to
+        #   stdout (fp is not stdout), so a stdout diff here always compares
+        #   two empty strings and proves nothing either way.
     ),
 ]
 
@@ -121,14 +142,31 @@ def run_once(dir_: Path, binary: str, args: List[str]) -> subprocess.CompletedPr
     return sh([str(dir_ / binary), *args], cwd=dir_, timeout=120)
 
 
-def check_correctness(baseline_dir: Path, optimized_dir: Path, binary: str, args: List[str]) -> str:
-    """'pass' | 'fail' | 'unchecked'. Compares stdout; if a program prints
-    nothing meaningful by default this can't tell pass from fail -- it says
-    so rather than guessing."""
+def check_correctness(
+    baseline_dir: Path, optimized_dir: Path, binary: str, args: List[str],
+    output_file: Optional[str] = None,
+) -> str:
+    """'pass' | 'fail' | 'unchecked'.
+
+    Diffs `output_file` (the program's actual computed result) when one is
+    given -- never stdout for these programs, several of which print
+    wall-clock timing that legitimately differs between two runs of the
+    *identical* binary. A stdout diff on timing-laden output isn't a
+    correctness check, it's a coin flip that happens to look like one.
+    Falls back to a stdout diff only when no output file is configured, and
+    says 'unchecked' rather than guessing if that stdout is empty on both.
+    """
     b = run_once(baseline_dir, binary, args)
     o = run_once(optimized_dir, binary, args)
     if b.returncode != 0 or o.returncode != 0:
         return "fail"
+
+    if output_file:
+        b_path, o_path = baseline_dir / output_file, optimized_dir / output_file
+        if not b_path.is_file() or not o_path.is_file():
+            return "unchecked"
+        return "pass" if b_path.read_bytes() == o_path.read_bytes() else "fail"
+
     b_out, o_out = b.stdout.strip(), o.stdout.strip()
     if not b_out and not o_out:
         return "unchecked"
@@ -182,7 +220,7 @@ def run_one(bm: Benchmark, args) -> dict:
             return result
 
     print("  checking correctness (stdout diff)...")
-    result["correctness"] = check_correctness(base_dir, opt_dir, bm.binary, bm.args)
+    result["correctness"] = check_correctness(base_dir, opt_dir, bm.binary, bm.args, bm.output_file)
     print(f"    correctness: {result['correctness']}")
     if result["correctness"] == "fail":
         print("    stopping here -- an optimization that changes output is not an optimization.")
