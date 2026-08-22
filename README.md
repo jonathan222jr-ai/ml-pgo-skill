@@ -96,7 +96,7 @@ agent/
   ledger.py                 append-only record of what was tried
   ml_pgo_agent.py           Claude-assisted analyze → suggest → validate
   helpers/benchmark_runner.py   runs a workload under gvprof
-skills/
+.claude/skills/            Claude Code project skills (invoke with /drgpum-memory-pgo etc.)
   drgpum-memory-pgo/        the master skill
     SKILL.md                workflow, rationalizations, termination clauses, memory
     scripts/                executable entry points

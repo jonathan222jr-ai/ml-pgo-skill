@@ -108,11 +108,11 @@ byte-kernel budget so findings are comparable within a run.
 ## Migrated
 
 - `agent/drgpum/` — new, the real parser and detectors
-- `skills/drgpum-memory-pgo/SKILL.md` — rewritten for the real workflow
+- `.claude/skills/drgpum-memory-pgo/SKILL.md` — rewritten for the real workflow
 - `agent/ml_pgo_agent.py` — rebuilt on `agent.drgpum`; three stages
   (analyze / suggest / validate), Claude interprets findings but never
   supplies metrics
-- `skills/{drg-profile-analyzer,optimization-suggester,benchmark-validator}/SKILL.md`
+- `.claude/skills/{drg-profile-analyzer,optimization-suggester,benchmark-validator}/SKILL.md`
 - Skills restructured to the layout on the project slides (`SKILL.md` + `scripts/` + `references/` + `assets/`), each with a
   Rationalizations section listing the excuses for skipping a step and why
   each is wrong � drawn from mistakes actually made on this project.
@@ -140,7 +140,7 @@ project's slides (ledger / view / policy) — is real and assigned. Only its
 *implementation* was unusable, being keyed on SM-utilization and bandwidth
 buckets. That concept is now implemented properly in **`agent/ledger.py`**: an
 append-only record keyed on finding kind, object id, and measured peak delta,
-with the termination clauses from `skills/drgpum-memory-pgo/SKILL.md` enforced in
+with the termination clauses from `.claude/skills/drgpum-memory-pgo/SKILL.md` enforced in
 `Ledger.should_stop()`.
 
 ## Fixtures are synthetic until a real capture exists
