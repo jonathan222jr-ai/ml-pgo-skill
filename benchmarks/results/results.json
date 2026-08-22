@@ -41,5 +41,18 @@
     "peak_reduction_pct_if_it_had_been_correct": 75.0,
     "note": "No speedup or peak-memory reduction is claimed: an optimization that changes the answer is not an optimization. The byte-count fields above are the real measured allocation sizes (DrGPUM measures cudaMalloc/cudaMemcpy sizes regardless of output correctness) but are explicitly NOT reported as a validated result.",
     "run_date": "2026-08-22"
+  },
+  {
+    "application": "lavaMD",
+    "type_of_inefficiency": "OVERSIZED_ALLOCATION (FOUR_VECTOR/fp -> FOUR_INT/int8_t for particle distance+charge)",
+    "diff_summary": "rv (distance) narrows from FOUR_VECTOR (4 doubles) to FOUR_INT (4 int8_t); host now stores rand()%10+1 as a raw int and the kernel divides by 10.0 on read, which looks numerically equivalent to the original host-side /10.0. qv (charge) narrows to int8_t too, but main.c's host-side generator for qv still computes (rand()%10+1)/10.0 -- a fraction in [0.1, 1.0] -- and assigns it to an int8_t.",
+    "correctness": "fail",
+    "correctness_basis": "result.txt diff: all 100,000 lines (every particle's force vector) differ, consistently ~50x smaller in magnitude with the same sign as baseline. Consistent with C truncation semantics on the qv assignment: any value in [0, 1) truncates to 0 (most charges), and only rand()%10==9 (charge exactly 1.0) survives as int8_t 1 -- a sparse, uniformly-scaled-down charge field rather than a uniform zero, which is why the force field is scaled rather than exactly zero.",
+    "speedup": null,
+    "peak_before_if_it_had_been_correct": 7855488,
+    "peak_after_if_it_had_been_correct": 4355488,
+    "peak_reduction_pct_if_it_had_been_correct": 44.6,
+    "note": "No speedup or peak-memory reduction is claimed. The byte counts are real measured allocation sizes from an earlier run of this same binary (before OUTPUT=1 was added to the build so a correctness check could run at all) -- allocation size is unaffected by that flag, so the number is real, but it is explicitly NOT reported as a validated result given the confirmed correctness failure.",
+    "run_date": "2026-08-22"
   }
 ]
