@@ -107,6 +107,7 @@ skills/
   benchmark-validator/      stage 3: verify and decide whether to iterate
 profiler-enhanced/          vendored DrGPUM source
 tests/                      30 tests; 6 against a real captured profile
+benchmarks/                 real baseline/optimized program pairs; see benchmarks/README.md
 MIGRATION.md                what was wrong before, and how it was fixed
 ```
 
@@ -157,6 +158,13 @@ real capture from an RTX 3090 — those are what prove the formats were derived
 correctly rather than plausibly. The `synthetic_run` fixture is
 format-accurate but its numbers are invented; it exists so the pipeline is
 testable off-GPU and is **not evidence of anything**.
+
+## Benchmark suite
+
+`benchmarks/run_suite.py` builds real baseline/optimized program pairs,
+times them, checks correctness, and profiles peak memory -- producing a real
+`(application, type of inefficiency, optimization, speedup)` table instead of
+one filled in by hand. See [benchmarks/README.md](benchmarks/README.md).
 
 ## Reference
 

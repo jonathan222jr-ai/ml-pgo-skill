@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+Real baseline-vs-optimized benchmark suite, for the (application, type of
+inefficiency, optimization, speedup) table the paper's Table 4 reports.
+
+This does NOT invent numbers. It builds real programs, times real runs,
+diffs real output for correctness, and profiles real memory under DrGPUM.
+If a step can't run here (no nvcc, no GPU, no DrGPUM toolchain), it says so
+and moves on -- it never fills in a result it didn't measure.
+
+Requires: the remote GPU machine, with nvcc on PATH, and (for the memory
+step) the DrGPUM toolchain sourced -- see README.md "Building the profiler".
+Takes zero GPU-side setup beyond that: all three programs below generate
+their own synthetic input, so there is no dataset to fetch first.
+
+    python benchmarks/run_suite.py                # everything
+    python benchmarks/run_suite.py --skip-profile  # timing + correctness only
+    python benchmarks/run_suite.py --only streamcluster
+    python benchmarks/run_suite.py --runs 9        # more timing samples
+
+Writes benchmarks/results/results.json and results.md. Also appends one
+Ledger entry per benchmark (runs/ledger.jsonl) so `python main.py ledger`
+shows these alongside any other optimization iterations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import List, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from agent.drgpum import analyze, human_bytes, parse_profile  # noqa: E402
+from agent.helpers.benchmark_runner import ProfilerNotFound, profile  # noqa: E402
+from agent.ledger import Ledger  # noqa: E402
+
+SAMPLES = ROOT / "profiler-enhanced" / "samples"
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+
+
+@dataclass
+class Benchmark:
+    name: str
+    baseline_dir: str          # relative to SAMPLES
+    optimized_dir: str         # relative to SAMPLES
+    binary: str                # built binary name, same in both dirs
+    args: List[str]            # run arguments (no external data files)
+    inefficiency: str          # what the diff actually does -- written by
+    #                            hand from reading the source diff, not
+    #                            inferred, since this is a claim about intent
+    diff_summary: str
+
+
+BENCHMARKS = [
+    Benchmark(
+        name="streamcluster",
+        baseline_dir="streamcluster",
+        optimized_dir="streamcluster-vp-opt",
+        binary="sc_gpu",
+        args=["10", "20", "256", "65536", "65536", "1000", "none", "output.txt", "1"],
+        inefficiency="REDUNDANT_H2D_COPY",
+        diff_summary=(
+            "Re-sends center_table / points / switch_membership to the device "
+            "every iteration even when unchanged since the last transfer. The "
+            "optimized version gates each cudaMemcpy behind a dirty flag."
+        ),
+    ),
+    Benchmark(
+        name="backprop",
+        baseline_dir="backprop",
+        optimized_dir="backprop-vp-opt",
+        binary="backprop",
+        args=["65536"],
+        inefficiency="REDUNDANT_ZERO_WRITE (value-pattern)",
+        diff_summary=(
+            "Writes a weight update unconditionally even when both the delta "
+            "and the old weight are exactly zero. The optimized version skips "
+            "the write (and the read-modify-write it implies) in that case."
+        ),
+    ),
+    Benchmark(
+        name="pathfinder",
+        baseline_dir="pathfinder",
+        optimized_dir="pathfinder-vp-opt",
+        binary="pathfinder",
+        args=["100000", "100", "20"],
+        inefficiency="OVERSIZED_ALLOCATION (int where uint8_t suffices)",
+        diff_summary=(
+            "data/wall/result are 4-byte int, though every value stored in "
+            "them is a small non-negative integer. The optimized version uses "
+            "uint8_t, cutting the allocation and every cudaMemcpy for these "
+            "arrays to 1/4 size."
+        ),
+    ),
+]
+
+
+def sh(cmd: List[str], cwd: Path, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
+    )
+
+
+def build(dir_: Path) -> Optional[str]:
+    """Return an error string, or None on success."""
+    r = sh(["make"], cwd=dir_, timeout=300)
+    if r.returncode != 0:
+        return f"make failed (exit {r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
+    return None
+
+
+def run_once(dir_: Path, binary: str, args: List[str]) -> subprocess.CompletedProcess:
+    return sh([str(dir_ / binary), *args], cwd=dir_, timeout=120)
+
+
+def check_correctness(baseline_dir: Path, optimized_dir: Path, binary: str, args: List[str]) -> str:
+    """'pass' | 'fail' | 'unchecked'. Compares stdout; if a program prints
+    nothing meaningful by default this can't tell pass from fail -- it says
+    so rather than guessing."""
+    b = run_once(baseline_dir, binary, args)
+    o = run_once(optimized_dir, binary, args)
+    if b.returncode != 0 or o.returncode != 0:
+        return "fail"
+    b_out, o_out = b.stdout.strip(), o.stdout.strip()
+    if not b_out and not o_out:
+        return "unchecked"
+    return "pass" if b_out == o_out else "fail"
+
+
+def time_median(dir_: Path, binary: str, args: List[str], runs: int) -> Optional[float]:
+    samples = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        r = run_once(dir_, binary, args)
+        if r.returncode != 0:
+            return None
+        samples.append(time.perf_counter() - t0)
+    return statistics.median(samples)
+
+
+def profile_peak(dir_: Path, binary: str, args: List[str], label: str) -> Optional[int]:
+    binpath = str((dir_ / binary).resolve())
+    try:
+        out = profile([binpath, *args], label=label, runs_dir=str(RESULTS_DIR / "runs"))
+    except (ProfilerNotFound, FileNotFoundError, subprocess.TimeoutExpired) as e:
+        print(f"    memory profiling skipped: {e}")
+        return None
+    p = parse_profile(out)
+    return p.current_memory_peak
+
+
+def run_one(bm: Benchmark, args) -> dict:
+    print(f"\n=== {bm.name} ===")
+    base_dir = SAMPLES / bm.baseline_dir
+    opt_dir = SAMPLES / bm.optimized_dir
+    result = {
+        "application": bm.name,
+        "type_of_inefficiency": bm.inefficiency,
+        "diff_summary": bm.diff_summary,
+        "correctness": "unchecked",
+        "speedup": None,
+        "peak_before": None,
+        "peak_after": None,
+        "peak_reduction_pct": None,
+        "error": None,
+    }
+
+    for label, d in (("baseline", base_dir), ("optimized", opt_dir)):
+        print(f"  building {label} ({d})...")
+        err = build(d)
+        if err:
+            result["error"] = f"build failed for {label}: {err}"
+            print(f"    FAILED: {err[:300]}")
+            return result
+
+    print("  checking correctness (stdout diff)...")
+    result["correctness"] = check_correctness(base_dir, opt_dir, bm.binary, bm.args)
+    print(f"    correctness: {result['correctness']}")
+    if result["correctness"] == "fail":
+        print("    stopping here -- an optimization that changes output is not an optimization.")
+        return result
+
+    if not args.skip_timing:
+        print(f"  timing ({args.runs} runs each)...")
+        t_base = time_median(base_dir, bm.binary, bm.args, args.runs)
+        t_opt = time_median(opt_dir, bm.binary, bm.args, args.runs)
+        if t_base and t_opt:
+            result["speedup"] = t_base / t_opt
+            print(f"    baseline {t_base*1000:.1f} ms, optimized {t_opt*1000:.1f} ms -> {result['speedup']:.2f}x")
+        else:
+            print("    timing run failed; leaving speedup unmeasured")
+
+    if not args.skip_profile:
+        print("  profiling under DrGPUM (needs GPU + toolchain on PATH)...")
+        peak_b = profile_peak(base_dir, bm.binary, bm.args, f"{bm.name}-baseline")
+        peak_o = profile_peak(opt_dir, bm.binary, bm.args, f"{bm.name}-optimized")
+        result["peak_before"], result["peak_after"] = peak_b, peak_o
+        if peak_b and peak_o:
+            result["peak_reduction_pct"] = (peak_b - peak_o) / peak_b * 100
+            print(f"    peak {human_bytes(peak_b)} -> {human_bytes(peak_o)} "
+                  f"({result['peak_reduction_pct']:.1f}%)")
+
+    return result
+
+
+def record_ledger(bm: Benchmark, result: dict) -> None:
+    led = Ledger(str(ROOT / "runs" / "ledger.jsonl"))
+    note = f"benchmark suite: application={bm.name}"
+    if result.get("speedup"):
+        note += f"; wall-clock speedup={result['speedup']:.2f}x"
+    if result.get("peak_reduction_pct") is not None:
+        note += f"; peak memory reduction={result['peak_reduction_pct']:.1f}%"
+    led.record(
+        kind=bm.inefficiency,
+        action=bm.diff_summary[:80],
+        correctness=result["correctness"] if result["correctness"] in ("pass", "fail", "unchecked") else "unchecked",
+        peak_before=result.get("peak_before"),
+        peak_after=result.get("peak_after"),
+        note=note,
+    )
+
+
+def write_report(results: List[dict]) -> None:
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    (RESULTS_DIR / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    lines = [
+        "| Application | Type of inefficiency | Optimization | Speedup | Peak memory |",
+        "|---|---|---|---|---|",
+    ]
+    for r in results:
+        speedup = f"{r['speedup']:.2f}x" if r.get("speedup") else "not measured"
+        if r.get("peak_reduction_pct") is not None:
+            peak = f"{human_bytes(r['peak_before'])} -> {human_bytes(r['peak_after'])} ({r['peak_reduction_pct']:.1f}%)"
+        else:
+            peak = "not measured"
+        correctness_flag = "" if r["correctness"] == "pass" else f"  [!] correctness: {r['correctness']}"
+        lines.append(
+            f"| {r['application']} | {r['type_of_inefficiency']} | "
+            f"{r['diff_summary'][:60]}... | {speedup}{correctness_flag} | {peak} |"
+        )
+    (RESULTS_DIR / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines))
+    print(f"\nWrote {RESULTS_DIR / 'results.json'} and {RESULTS_DIR / 'results.md'}")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--only", help="run a single benchmark by name")
+    p.add_argument("--runs", type=int, default=5, help="timing samples per variant")
+    p.add_argument("--skip-profile", action="store_true", help="skip the DrGPUM memory step")
+    p.add_argument("--skip-timing", action="store_true", help="skip wall-clock timing")
+    p.add_argument("--no-ledger", action="store_true", help="don't append to runs/ledger.jsonl")
+    args = p.parse_args(argv)
+
+    benchmarks = [b for b in BENCHMARKS if not args.only or b.name == args.only]
+    if not benchmarks:
+        print(f"no benchmark named {args.only!r}; choices: {[b.name for b in BENCHMARKS]}")
+        return 2
+
+    results = []
+    for bm in benchmarks:
+        r = run_one(bm, args)
+        results.append(r)
+        if not args.no_ledger and not r.get("error"):
+            record_ledger(bm, r)
+
+    write_report(results)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
