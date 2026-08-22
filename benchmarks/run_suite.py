@@ -33,7 +33,7 @@ import statistics
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import List, Optional
 
@@ -66,6 +66,11 @@ class Benchmark:
     #   their actual computed result to a file -- diffing stdout there is not
     #   a correctness check, it is a coin flip. Set this whenever the source
     #   confirms such a file exists (grep for `fopen`/`FILE *fp`).
+    make_args: List[str] = field(default_factory=list)  # extra `make VAR=val`
+    #   arguments, for a Makefile that gates real output behind a flag (e.g.
+    #   lavaMD's result.txt write is `#ifdef OUTPUT`, compiled in only with
+    #   `make OUTPUT=1` -- without it the binary runs fine, exits 0, and
+    #   silently never writes the file the correctness check needs).
 
 
 BENCHMARKS = [
@@ -149,6 +154,9 @@ BENCHMARKS = [
         #   in main.c, writing the final force vector (fv_cpu) per particle --
         #   fv_cpu's type is unchanged (still FOUR_VECTOR) in both variants,
         #   so this is a clean apples-to-apples diff target.
+        make_args=["OUTPUT=1"],  # the fopen/fprintf block above is
+        #   `#ifdef OUTPUT` -- without this the binary builds, runs, exits 0,
+        #   and never writes result.txt at all.
     ),
 ]
 
@@ -180,14 +188,25 @@ def cuda_lib_dirs() -> List[str]:
     return [str(p) for p in candidates if p.is_dir()]
 
 
-def build(dir_: Path) -> Optional[str]:
-    """Return an error string, or None on success."""
+def build(dir_: Path, make_args: Optional[List[str]] = None) -> Optional[str]:
+    """Return an error string, or None on success.
+
+    Always `make clean` first. Plain `make` only looks at file timestamps,
+    not compiler flags -- a stale .o built without e.g. `OUTPUT=1` looks
+    up to date against an unchanged .c and will not be recompiled just
+    because this call asks for a different flag, silently reusing the old
+    object file. Rebuilding a small sample program from scratch is cheap;
+    a build that quietly ignores make_args is not.
+    """
     env = os.environ.copy()
     lib_dirs = cuda_lib_dirs()
     if lib_dirs:
         existing = env.get("LIBRARY_PATH", "")
         env["LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([existing] if existing else []))
-    r = subprocess.run(["make"], cwd=dir_, capture_output=True, text=True, timeout=300, env=env)
+    subprocess.run(["make", "clean"], cwd=dir_, capture_output=True, text=True, timeout=60, env=env)
+    r = subprocess.run(
+        ["make", *(make_args or [])], cwd=dir_, capture_output=True, text=True, timeout=300, env=env
+    )
     if r.returncode != 0:
         return f"make failed (exit {r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
     return None
@@ -268,7 +287,7 @@ def run_one(bm: Benchmark, args) -> dict:
 
     for label, d in (("baseline", base_dir), ("optimized", opt_dir)):
         print(f"  building {label} ({d})...")
-        err = build(d)
+        err = build(d, bm.make_args)
         if err:
             result["error"] = f"build failed for {label}: {err}"
             print(f"    FAILED: {err[:300]}")
