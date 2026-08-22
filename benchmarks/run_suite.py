@@ -121,6 +121,33 @@ BENCHMARKS = [
         #   stdout (fp is not stdout), so a stdout diff here always compares
         #   two empty strings and proves nothing either way.
     ),
+    Benchmark(
+        name="lavaMD",
+        baseline_dir="lavaMD",
+        optimized_dir="lavaMD-vp-opt",
+        binary="lavaMD",
+        args=["-boxes1d", "10"],
+        inefficiency="OVERSIZED_ALLOCATION (FOUR_VECTOR/fp -> FOUR_INT/int8_t for particle distance+charge)",
+        diff_summary=(
+            "rv (distance) goes from FOUR_VECTOR (4 doubles) to FOUR_INT (4 "
+            "int8_t): host now stores rand()%10+1 as a raw small int instead "
+            "of dividing by 10.0 first, and the kernel divides by 10.0 on the "
+            "way into shared memory instead -- same host RNG draws, so this "
+            "part looks numerically equivalent. qv (charge) also narrows to "
+            "int8_t and the kernel was updated to divide by 10.0 on read, but "
+            "main.c's host-side generator for qv (line ~242) still computes "
+            "(rand()%10+1)/10.0 -- a fraction in [0.1, 1.0] -- and stores it "
+            "into an int8_t, which truncates to exactly 0 for every particle. "
+            "Read from the source; not yet run. If that reading is right, "
+            "every charge becomes 0 in the optimized variant and the "
+            "correctness check below should fail for that reason specifically "
+            "-- worth confirming empirically rather than trusting the diff."
+        ),
+        output_file="result.txt",  # `FILE *fptr = fopen("result.txt", "w")`
+        #   in main.c, writing the final force vector (fv_cpu) per particle --
+        #   fv_cpu's type is unchanged (still FOUR_VECTOR) in both variants,
+        #   so this is a clean apples-to-apples diff target.
+    ),
 ]
 
 
